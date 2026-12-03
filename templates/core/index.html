@@ -1,0 +1,264 @@
+{% extends "base.html" %}
+
+{% block content %}
+<!-- Screen 1: Homepage -->
+<section class="screen active" id="home">
+  <div class="hero">
+    <div>
+      <div class="eyebrow"><span class="dot"></span> YOUR GLOBAL EDUCATION STARTS HERE</div>
+      <h1 class="hero-display">
+        <button aria-label="Find Your University and Course — create your profile" class="hero-start hero-complete" onclick="go('form')" type="button">
+          <span class="hero-pretitle">Find Your</span>
+          <span class="hero-mainline">University &amp; Course</span>
+        </button>
+      </h1>
+      <p class="lede">A simpler way to explore universities abroad. Discover programs, understand requirements, and take your next step with clarity.</p>
+      <div class="cta">
+        <button class="ghost" onclick="scrollToInfo()">How it works ↓</button>
+      </div>
+      <div class="smallnote">A thoughtful first step towards studying abroad ✦</div>
+    </div>
+
+    <div aria-hidden="true" class="viz">
+      <div class="orbital"></div>
+      <div class="floatcard center">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:13px">
+          <strong style="font-size:13px">Your study journey</strong>
+          <span class="pill">● Exploring</span>
+        </div>
+        <div class="profileline">
+          <span class="miniicon">🎓</span>
+          <div>
+            <strong>Find the right fit</strong>
+            <div class="minititle">Discover university programs</div>
+          </div>
+          <span style="margin-left:auto;color:#6693ec">✓</span>
+        </div>
+        <div class="profileline">
+          <span class="miniicon">✧</span>
+          <div>
+            <strong>Understand your path</strong>
+            <div class="minititle">Requirements &amp; possibilities</div>
+          </div>
+        </div>
+        <div class="profileline" style="border:0">
+          <span class="miniicon">↗</span>
+          <div>
+            <strong>Make your move</strong>
+            <div class="minititle">Plan your next steps</div>
+          </div>
+        </div>
+        <div style="margin-top:12px;border-radius:8px;height:5px;background:#eef1f8">
+          <div style="width:64%;background:linear-gradient(90deg,#4f71ed,#98b2ff);height:100%;border-radius:8px"></div>
+        </div>
+      </div>
+
+      <div class="floatcard chip1" style="display:flex;gap:10px;align-items:center">
+        <span class="badgeicon">✧</span>
+        <div>
+          <strong style="font-size:12px">Smart matching</strong>
+          <div class="minititle">Find your path</div>
+        </div>
+      </div>
+
+      <div class="floatcard chip2">
+        <div class="minititle">Your possibilities</div>
+        <div class="bars">
+          <i style="--h:22px;--d:0s"></i>
+          <i style="--h:35px;--d:-.8s"></i>
+          <i style="--h:27px;--d:-1.6s"></i>
+          <i style="--h:42px;--d:-2.4s"></i>
+          <i style="--h:31px;--d:-.4s"></i>
+        </div>
+      </div>
+
+      <div class="floatcard chip3" style="display:flex;align-items:center;gap:9px">
+        <span style="font-size:21px">🌏</span>
+        <div>
+          <strong style="font-size:12px">Explore worldwide</strong>
+          <div class="minititle">Choose your destination</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="how" style="padding:32px 0 62px">
+    <div class="sectionhead">
+      <span class="eyebrow">HOW IT WORKS</span>
+      <h2>Three simple steps.<br>More confident decisions.</h2>
+    </div>
+    <div class="countries" style="margin-top:22px">
+      <div class="country" style="cursor:default">
+        <div class="flag">◉</div>
+        <h3>01. Create your profile</h3>
+        <p>Your academic journey in one simple form.</p>
+      </div>
+      <div class="country" style="cursor:default">
+        <div class="flag">⌁</div>
+        <h3>02. Explore your options</h3>
+        <p>Choose a country or try automatic matching.</p>
+      </div>
+      <div class="country" style="cursor:default">
+        <div class="flag">✧</div>
+        <h3>03. Plan what comes next</h3>
+        <p>View programs and understand requirements.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Screen 2: Registration Form -->
+<section class="screen" id="form">
+  <div class="progress">
+    <div class="step on"></div>
+    <div class="step"></div>
+    <div class="step"></div>
+  </div>
+  <div class="sectionhead">
+    <div class="eyebrow">STEP 01 / CREATE YOUR PROFILE</div>
+    <h2>Tell us about <span class="headline-accent">yourself.</span></h2>
+    <p>Just a few details to make your university search more relevant.</p>
+  </div>
+  <p class="edit-context">Update your details to refresh your course recommendations.</p>
+  <form class="card formcard" id="profileForm">
+    <div class="formtop">
+      <strong>Student information</strong>
+      <small>* Required fields</small>
+    </div>
+    <div class="fields">
+      <div class="field">
+        <label for="firstName">First name <span>*</span></label>
+        <input autocomplete="given-name" id="firstName" name="firstName" placeholder="First Name" required>
+      </div>
+      <div class="field">
+        <label for="lastName">Last name <span>*</span></label>
+        <input autocomplete="family-name" id="lastName" name="lastName" placeholder="Last Name" required type="text">
+      </div>
+      <div class="field">
+        <label for="mobile">Mobile phone <span>*</span></label>
+        <input autocomplete="tel" id="mobile" name="mobile" pattern="[0-9+\(\)\- ]{8,20}" placeholder="e.g. +8801XXXXXXXXX" required type="tel">
+      </div>
+      <div class="field">
+        <label for="email">Email address <span>*</span></label>
+        <input autocomplete="email" id="email" name="email" placeholder="you@example.com" required type="email">
+      </div>
+      <div class="field">
+        <label for="ssc">SSC GPA (out of 5.00) <span>*</span></label>
+        <input id="ssc" max="5" min="0" name="ssc" placeholder="e.g. 4.75" required step="0.01" type="number">
+      </div>
+      <div class="field">
+        <label for="sscYear">SSC passing year <span>*</span></label>
+        <input id="sscYear" max="2035" min="1980" name="sscYear" placeholder="e.g. 2020" required type="number">
+      </div>
+      <div class="field">
+        <label for="hsc">HSC GPA (out of 5.00) <span>*</span></label>
+        <input id="hsc" max="5" min="0" name="hsc" placeholder="e.g. 4.50" required step="0.01" type="number">
+      </div>
+      <div class="field">
+        <label for="hscYear">HSC passing year <span>*</span></label>
+        <input id="hscYear" max="2035" min="1980" name="hscYear" placeholder="e.g. 2022" required type="number">
+      </div>
+    </div>
+
+    <div class="optional">
+      <h3>Bachelor's qualification <span style="color:#9aa6bb;font-weight:500">— Optional</span></h3>
+      <p>Completed or pursuing a bachelor's degree? Add these details if applicable.</p>
+      <div class="fields">
+        <div class="field">
+          <label for="bachelor">Bachelor's CGPA (out of 4.00)</label>
+          <input id="bachelor" max="4" min="0" name="bachelor" placeholder="e.g. 3.20" step="0.01" type="number">
+        </div>
+        <div class="field">
+          <label for="bachelorYear">Bachelor's passing year</label>
+          <input id="bachelorYear" max="2035" min="1980" name="bachelorYear" placeholder="e.g. 2025" type="number">
+        </div>
+      </div>
+      <div class="ielts-final">
+        <div class="field">
+          <label for="ielts">IELTS overall score <span>*</span></label>
+          <input id="ielts" max="9" min="0" name="ielts" placeholder="e.g. 6.5" required step="0.5" type="number">
+        </div>
+      </div>
+    </div>
+
+    <div class="formfoot">
+      <div class="hint">🔒 Demo only — data stays in this browser session.</div>
+      <button class="primary" type="submit" id="formSubmitBtn">Explore Opportunities ↗</button>
+    </div>
+  </form>
+</section>
+
+<!-- Screen 3: Registration Success -->
+<section class="screen" id="success">
+  <div class="card success">
+    <div class="bigcheck">✓</div>
+    <div class="eyebrow">PROFILE CREATED</div>
+    <h2>You're all set,<br><span id="greeting" style="color:var(--blue)">future explorer.</span></h2>
+    <p>Your profile is ready. Now choose a destination or let StudyPath help you discover programs that may fit your background.</p>
+    <button class="primary" onclick="go('countries')">Explore opportunities ↗</button>
+  </div>
+</section>
+
+<!-- Screen 4: Country Choices & Automatic Discovery -->
+<section class="screen" id="countries">
+  <div class="progress">
+    <div class="step on"></div>
+    <div class="step on"></div>
+    <div class="step"></div>
+  </div>
+  <div class="sectionhead">
+    <span class="eyebrow">STEP 02 / EXPLORE DESTINATIONS</span>
+    <h2 class="destination-title">Which country<br><span class="destination-highlight">do you prefer?</span></h2>
+    <p>Choose your dream destination, or let us help you explore programs using your profile.</p>
+  </div>
+  <div class="countries" id="countryGrid"></div>
+</section>
+
+<!-- Screen 5: University Listings -->
+<section class="screen" id="universities">
+  <div class="toolbar">
+    <button class="back" onclick="go('countries')">← All destinations</button>
+    <input aria-label="Search universities" class="search" id="uniSearch" oninput="renderUniversities()" placeholder="Search universities...">
+  </div>
+  <div class="sectionhead" style="margin-top:10px">
+    <span class="eyebrow" id="uniKicker">UNIVERSITIES</span>
+    <h2 id="uniTitle">Explore universities.</h2>
+    <p>Browse available sample university profiles. Full university coverage and live QS data require verified data integration.</p>
+  </div>
+  <div id="universityLevelNote"></div>
+  <div class="list" id="uniList"></div>
+</section>
+
+<!-- Screen 6: University Details & Course Listings -->
+<section class="screen" id="universityDetail">
+  <button class="back" onclick="go('universities')">← Back to universities</button>
+  <div class="detail">
+    <div class="card" id="universityPanel"></div>
+    <h2 class="sectiontitle">Explore courses</h2>
+    <p class="secondary" style="font-size:13px">Select a course to see tuition, scholarship and application information.</p>
+    <div id="courseLevelNote"></div>
+    <div id="courseList"></div>
+  </div>
+</section>
+
+<!-- Screen 7: Course Details -->
+<section class="screen" id="courseDetail">
+  <button class="back" onclick="go('universityDetail')">← Back to courses</button>
+  <div class="detail">
+    <div class="card" id="coursePanel"></div>
+  </div>
+</section>
+
+<!-- Screen 8: Find Your Course Automatically -->
+<section class="screen" id="auto">
+  <div class="toolbar">
+    <button class="back" onclick="go('countries')">← All destinations</button>
+  </div>
+  <div class="sectionhead">
+    <span class="eyebrow">✧ PERSONALIZED DISCOVERY</span>
+    <h2>Your possibilities,<br><span style="color:var(--blue)">all in one place.</span></h2>
+    <p>Explore sample programs grouped by country. Matching depends on verified program requirements and is not available in this UI-only prototype.</p>
+  </div>
+  <div id="autoContent"></div>
+</section>
+{% endblock %}

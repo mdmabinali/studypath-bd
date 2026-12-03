@@ -1,0 +1,48 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}StudyPath — Find your future{% endblock %}</title>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{% static 'core/css/styles.css' %}">
+</head>
+<body>
+  <div class="ambient">
+    <div class="gridfade"></div>
+    <div class="orb a"></div>
+    <div class="orb b"></div>
+    <div class="orb c"></div>
+  </div>
+
+  <div class="shell">
+    <header class="nav">
+      <div class="brand" onclick="go('home')">
+        <span class="mark">✦</span> StudyPath<span style="color:#4168ed">.</span>
+      </div>
+      <div class="navright">
+        <span>Discover your next chapter</span>
+        <button type="button" id="profileAccess" class="profile-access" onclick="editProfile()" aria-label="View or edit your student profile" title="Edit your profile">
+          <span class="profile-avatar" id="profileAvatar" aria-hidden="true">👤</span>
+          <span class="profile-label">My Profile</span>
+        </button>
+        <button class="tinybtn" onclick="go(profile?'countries':'form')" id="navAction">Get started ↗</button>
+      </div>
+    </header>
+
+    <main class="container">
+      {% block content %}{% endblock %}
+
+      <div class="bottomstrip">
+        <span>✦ StudyPath — Your future, made clearer.</span>
+        <span>Designed for Bangladeshi students</span>
+        <span>UI concept • Demo data</span>
+      </div>
+    </main>
+  </div>
+
+  <script src="{% static 'core/js/app.js' %}"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>
