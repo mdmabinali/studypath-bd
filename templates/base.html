@@ -8,7 +8,7 @@
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="{% static 'core/css/styles.css' %}">
 </head>
-<body>
+<body data-profile-url="{% url 'core:current_profile' %}">
   <div class="ambient">
     <div class="gridfade"></div>
     <div class="orb a"></div>
@@ -23,11 +23,11 @@
       </div>
       <div class="navright">
         <span>Discover your next chapter</span>
-        <button type="button" id="profileAccess" class="profile-access" onclick="editProfile()" aria-label="View or edit your student profile" title="Edit your profile">
-          <span class="profile-avatar" id="profileAvatar" aria-hidden="true">👤</span>
+        <button type="button" id="profileAccess" class="profile-access{% if student_profile %} visible{% endif %}" onclick="editProfile()" aria-label="View or edit your student profile" title="Edit your profile">
+          <span class="profile-avatar" id="profileAvatar" aria-hidden="true">{% if student_profile %}{{ student_profile.first_name|slice:":1"|upper }}{% else %}👤{% endif %}</span>
           <span class="profile-label">My Profile</span>
         </button>
-        <button class="tinybtn" onclick="go(profile?'countries':'form')" id="navAction">Get started ↗</button>
+        <button class="tinybtn" onclick="go(profile?'countries':'form')" id="navAction">{% if student_profile %}Explore ↗{% else %}Get started ↗{% endif %}</button>
       </div>
     </header>
 

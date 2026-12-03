@@ -2,7 +2,7 @@
 
 {% block content %}
 <!-- Screen 1: Homepage -->
-<section class="screen active" id="home">
+<section class="screen{% if active_screen == 'home' or not active_screen %} active{% endif %}" id="home">
   <div class="hero">
     <div>
       <div class="eyebrow"><span class="dot"></span> YOUR GLOBAL EDUCATION STARTS HERE</div>
@@ -108,7 +108,7 @@
 </section>
 
 <!-- Screen 2: Registration Form -->
-<section class="screen" id="form">
+<section class="screen{% if active_screen == 'form' %} active{% endif %}" id="form">
   <div class="progress">
     <div class="step on"></div>
     <div class="step"></div>
@@ -120,43 +120,55 @@
     <p>Just a few details to make your university search more relevant.</p>
   </div>
   <p class="edit-context">Update your details to refresh your course recommendations.</p>
-  <form class="card formcard" id="profileForm">
+  <form class="card formcard" id="profileForm" method="post" action="{% url 'core:save_profile' %}">
+    {% csrf_token %}
     <div class="formtop">
       <strong>Student information</strong>
       <small>* Required fields</small>
     </div>
+    <div id="formErrors" class="form-errors" role="alert"{% if not form.non_field_errors %} hidden{% endif %}>
+      {% for error in form.non_field_errors %}{{ error }}{% endfor %}
+    </div>
     <div class="fields">
-      <div class="field">
+      <div class="field{% if form.first_name.errors %} has-error{% endif %}">
         <label for="firstName">First name <span>*</span></label>
-        <input autocomplete="given-name" id="firstName" name="firstName" placeholder="First Name" required>
+        {{ form.first_name }}
+        <div class="field-error" data-error-for="first_name">{% if form.first_name.errors %}{{ form.first_name.errors|join:", " }}{% endif %}</div>
       </div>
-      <div class="field">
+      <div class="field{% if form.last_name.errors %} has-error{% endif %}">
         <label for="lastName">Last name <span>*</span></label>
-        <input autocomplete="family-name" id="lastName" name="lastName" placeholder="Last Name" required type="text">
+        {{ form.last_name }}
+        <div class="field-error" data-error-for="last_name">{% if form.last_name.errors %}{{ form.last_name.errors|join:", " }}{% endif %}</div>
       </div>
-      <div class="field">
+      <div class="field{% if form.mobile.errors %} has-error{% endif %}">
         <label for="mobile">Mobile phone <span>*</span></label>
-        <input autocomplete="tel" id="mobile" name="mobile" pattern="[0-9+\(\)\- ]{8,20}" placeholder="e.g. +8801XXXXXXXXX" required type="tel">
+        {{ form.mobile }}
+        <div class="field-error" data-error-for="mobile">{% if form.mobile.errors %}{{ form.mobile.errors|join:", " }}{% endif %}</div>
       </div>
-      <div class="field">
+      <div class="field{% if form.email.errors %} has-error{% endif %}">
         <label for="email">Email address <span>*</span></label>
-        <input autocomplete="email" id="email" name="email" placeholder="you@example.com" required type="email">
+        {{ form.email }}
+        <div class="field-error" data-error-for="email">{% if form.email.errors %}{{ form.email.errors|join:", " }}{% endif %}</div>
       </div>
-      <div class="field">
+      <div class="field{% if form.ssc_gpa.errors %} has-error{% endif %}">
         <label for="ssc">SSC GPA (out of 5.00) <span>*</span></label>
-        <input id="ssc" max="5" min="0" name="ssc" placeholder="e.g. 4.75" required step="0.01" type="number">
+        {{ form.ssc_gpa }}
+        <div class="field-error" data-error-for="ssc_gpa">{% if form.ssc_gpa.errors %}{{ form.ssc_gpa.errors|join:", " }}{% endif %}</div>
       </div>
-      <div class="field">
+      <div class="field{% if form.ssc_passing_year.errors %} has-error{% endif %}">
         <label for="sscYear">SSC passing year <span>*</span></label>
-        <input id="sscYear" max="2035" min="1980" name="sscYear" placeholder="e.g. 2020" required type="number">
+        {{ form.ssc_passing_year }}
+        <div class="field-error" data-error-for="ssc_passing_year">{% if form.ssc_passing_year.errors %}{{ form.ssc_passing_year.errors|join:", " }}{% endif %}</div>
       </div>
-      <div class="field">
+      <div class="field{% if form.hsc_gpa.errors %} has-error{% endif %}">
         <label for="hsc">HSC GPA (out of 5.00) <span>*</span></label>
-        <input id="hsc" max="5" min="0" name="hsc" placeholder="e.g. 4.50" required step="0.01" type="number">
+        {{ form.hsc_gpa }}
+        <div class="field-error" data-error-for="hsc_gpa">{% if form.hsc_gpa.errors %}{{ form.hsc_gpa.errors|join:", " }}{% endif %}</div>
       </div>
-      <div class="field">
+      <div class="field{% if form.hsc_passing_year.errors %} has-error{% endif %}">
         <label for="hscYear">HSC passing year <span>*</span></label>
-        <input id="hscYear" max="2035" min="1980" name="hscYear" placeholder="e.g. 2022" required type="number">
+        {{ form.hsc_passing_year }}
+        <div class="field-error" data-error-for="hsc_passing_year">{% if form.hsc_passing_year.errors %}{{ form.hsc_passing_year.errors|join:", " }}{% endif %}</div>
       </div>
     </div>
 
@@ -164,25 +176,28 @@
       <h3>Bachelor's qualification <span style="color:#9aa6bb;font-weight:500">— Optional</span></h3>
       <p>Completed or pursuing a bachelor's degree? Add these details if applicable.</p>
       <div class="fields">
-        <div class="field">
+        <div class="field{% if form.bachelor_cgpa.errors %} has-error{% endif %}">
           <label for="bachelor">Bachelor's CGPA (out of 4.00)</label>
-          <input id="bachelor" max="4" min="0" name="bachelor" placeholder="e.g. 3.20" step="0.01" type="number">
+          {{ form.bachelor_cgpa }}
+          <div class="field-error" data-error-for="bachelor_cgpa">{% if form.bachelor_cgpa.errors %}{{ form.bachelor_cgpa.errors|join:", " }}{% endif %}</div>
         </div>
-        <div class="field">
+        <div class="field{% if form.bachelor_passing_year.errors %} has-error{% endif %}">
           <label for="bachelorYear">Bachelor's passing year</label>
-          <input id="bachelorYear" max="2035" min="1980" name="bachelorYear" placeholder="e.g. 2025" type="number">
+          {{ form.bachelor_passing_year }}
+          <div class="field-error" data-error-for="bachelor_passing_year">{% if form.bachelor_passing_year.errors %}{{ form.bachelor_passing_year.errors|join:", " }}{% endif %}</div>
         </div>
       </div>
       <div class="ielts-final">
-        <div class="field">
+        <div class="field{% if form.ielts_overall.errors %} has-error{% endif %}">
           <label for="ielts">IELTS overall score <span>*</span></label>
-          <input id="ielts" max="9" min="0" name="ielts" placeholder="e.g. 6.5" required step="0.5" type="number">
+          {{ form.ielts_overall }}
+          <div class="field-error" data-error-for="ielts_overall">{% if form.ielts_overall.errors %}{{ form.ielts_overall.errors|join:", " }}{% endif %}</div>
         </div>
       </div>
     </div>
 
     <div class="formfoot">
-      <div class="hint">🔒 Demo only — data stays in this browser session.</div>
+      <div class="hint">🔒 Saved privately in your StudyPath session.</div>
       <button class="primary" type="submit" id="formSubmitBtn">Explore Opportunities ↗</button>
     </div>
   </form>
@@ -193,14 +208,14 @@
   <div class="card success">
     <div class="bigcheck">✓</div>
     <div class="eyebrow">PROFILE CREATED</div>
-    <h2>You're all set,<br><span id="greeting" style="color:var(--blue)">future explorer.</span></h2>
+    <h2>You're all set,<br><span id="greeting" style="color:var(--blue)">{% if student_profile %}{{ student_profile.first_name }}.{% else %}future explorer.{% endif %}</span></h2>
     <p>Your profile is ready. Now choose a destination or let StudyPath help you discover programs that may fit your background.</p>
     <button class="primary" onclick="go('countries')">Explore opportunities ↗</button>
   </div>
 </section>
 
 <!-- Screen 4: Country Choices & Automatic Discovery -->
-<section class="screen" id="countries">
+<section class="screen{% if active_screen == 'countries' %} active{% endif %}" id="countries">
   <div class="progress">
     <div class="step on"></div>
     <div class="step on"></div>
@@ -261,4 +276,6 @@
   </div>
   <div id="autoContent"></div>
 </section>
+
+{{ catalog_data|json_script:"study-catalog-data" }}
 {% endblock %}
