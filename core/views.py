@@ -54,7 +54,9 @@ def _serialize_course(course):
         'tuition_fee': f'{course.tuition_fee:,.2f}' if course.tuition_fee is not None else '',
         'currency': course.currency,
         'tuition_academic_year': course.tuition_academic_year,
+        'tuition_fee_period': course.tuition_fee_period,
         'duration': course.duration,
+        'campus': course.campus,
         'intake': course.intake,
         'min_ielts_overall': f'{course.min_ielts_overall:.1f}' if course.min_ielts_overall is not None else '',
         'min_ielts_listening': (
@@ -80,7 +82,7 @@ def _build_catalog_payload():
     countries_qs = Country.objects.filter(is_active=True)
     active_courses_prefetch = Prefetch(
         'courses',
-        queryset=Course.objects.filter(is_active=True).order_by('degree_level', 'name'),
+        queryset=Course.objects.filter(is_active=True, is_approved=True).order_by('degree_level', 'name'),
         to_attr='active_courses',
     )
     universities_qs = (

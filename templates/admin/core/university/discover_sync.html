@@ -1,0 +1,136 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; <a href="{% url 'admin:core_university_changelist' %}">Universities</a>
+  &rsaquo; <a href="{% url 'admin:core_university_change' university.pk %}">{{ university.name }}</a>
+  &rsaquo; Discover &amp; Sync Courses
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+  <div style="margin-bottom: 16px; display: flex; gap: 10px; flex-wrap: wrap;">
+    <a href="{% url 'admin:core_university_change' university.pk %}" class="button" style="padding: 8px 14px;">
+      ← Back to {{ university.name }}
+    </a>
+    <a href="{{ drafts_review_url }}" class="button" style="padding: 8px 14px;">
+      Review New Drafts ({{ pending_drafts_count }})
+    </a>
+    <a href="{{ pending_updates_url }}" class="button" style="padding: 8px 14px;">
+      Pending Field Updates ({{ pending_field_changes_count }})
+    </a>
+    <a href="{{ csv_fallback_url }}" class="button" style="padding: 8px 14px;">
+      CSV Import Fallback
+    </a>
+  </div>
+
+  <div class="module aligned" style="padding: 16px; margin-bottom: 20px;">
+    <h2>Discover &amp; Sync Courses — {{ university.name }}</h2>
+    <p class="help">
+      Official website: <strong>{{ university.official_website|default:"(not set)" }}</strong>.<br>
+      Discovered programs are always saved as <strong>reviewable drafts</strong> (never published automatically until staff inspect the official source link and approve).
+      Respects <code>robots.txt</code>, avoids login/CAPTCHA walls, and never deletes existing courses if a page disappears.
+    </p>
+
+    <form method="post">
+      {% csrf_token %}
+      <fieldset class="module aligned">
+        <div class="form-row">
+          <label for="id_course_catalogue_url">Course Catalogue URL (optional):</label>
+          <input type="url" name="course_catalogue_url" id="id_course_catalogue_url" value="{{ university.course_catalogue_url }}" style="width: 420px; max-width: 100%;" placeholder="Leave blank to auto-discover from official website">
+          <div class="help">Example: <code>https://www.murdoch.edu.au/study/courses</code></div>
+        </div>
+        <div class="form-row">
+          <label for="id_max_pages">Max pages to check this run:</label>
+          <input type="number" name="max_pages" id="id_max_pages" value="30" min="1" max="150">
+          <div class="help">Keeps interactive Admin runs fast and polite (1–150 pages).</div>
+        </div>
+      </fieldset>
+      <div class="submit-row">
+        <input type="submit" value="Discover &amp; Sync Courses" class="default">
+      </div>
+    </form>
+  </div>
+
+  {% if sync_run %}
+  <div class="module" style="padding: 16px; margin-bottom: 20px;">
+    <h2>Sync Report — {{ sync_run.get_status_display }}</h2>
+    <p>{{ sync_run.report_notes }}</p>
+    <div style="display: flex; gap: 16px; flex-wrap: wrap; margin: 10px 0 16px;">
+      <span><strong>Pages checked:</strong> {{ sync_run.pages_checked }}</span>
+      <span><strong>Discovered:</strong> {{ sync_run.discovered_count }}</span>
+      <span style="color: #168a72;"><strong>New drafts imported:</strong> {{ sync_run.imported_drafts_count }}</span>
+      <span style="color: #168a72;"><strong>Auto-applied fields:</strong> {{ sync_run.auto_applied_count }}</span>
+      <span style="color: #2b59c3;"><strong>Proposed updates:</strong> {{ sync_run.proposed_updates_count }}</span>
+      <span><strong>Skipped (study areas / non-degrees):</strong> {{ sync_run.skipped_count }}</span>
+      <span><strong>Duplicates:</strong> {{ sync_run.duplicate_count }}</span>
+      <span><strong>Missing source:</strong> {{ sync_run.missing_count }}</span>
+      <span style="color: #ba2121;"><strong>Failed / Blocked:</strong> {{ sync_run.failed_count }}</span>
+    </div>
+
+    {% if run_logs %}
+    <div style="overflow-x: auto;">
+      <table style="width: 100%; border-collapse: collapse;">
+        <thead>
+          <tr>
+            <th>Outcome</th>
+            <th>HTTP</th>
+            <th>Source URL</th>
+            <th>Details</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for log in run_logs %}
+          <tr style="border-top: 1px solid var(--hairline-color, #ddd);">
+            <td><strong>{{ log.get_outcome_display }}</strong></td>
+            <td>{{ log.http_status|default:"—" }}</td>
+            <td><a href="{{ log.source_url }}" target="_blank" rel="noopener noreferrer">{{ log.source_url }}</a></td>
+            <td>{{ log.message|default:"—" }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if recent_runs %}
+  <div class="module" style="padding: 16px;">
+    <h3>Recent Sync History</h3>
+    <table style="width: 100%; border-collapse: collapse;">
+      <thead>
+        <tr>
+          <th>Started</th>
+          <th>Trigger</th>
+          <th>Status</th>
+          <th>Discovered</th>
+          <th>New Drafts</th>
+          <th>Updates</th>
+          <th>Skipped</th>
+          <th>Failed</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for run in recent_runs %}
+        <tr style="border-top: 1px solid var(--hairline-color, #ddd);">
+          <td>{{ run.started_at }}</td>
+          <td>{{ run.get_trigger_type_display }}</td>
+          <td>{{ run.get_status_display }}</td>
+          <td>{{ run.discovered_count }}</td>
+          <td>{{ run.imported_drafts_count }}</td>
+          <td>{{ run.proposed_updates_count }}</td>
+          <td>{{ run.skipped_count }}</td>
+          <td>{{ run.failed_count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

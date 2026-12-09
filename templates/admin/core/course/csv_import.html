@@ -1,0 +1,165 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; <a href="{% url 'admin:core_course_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+  &rsaquo; Bulk Import Courses (CSV)
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+  <div style="margin-bottom: 18px; display: flex; gap: 12px; flex-wrap: wrap; align-items: center;">
+    <a href="{% url 'admin:core_course_csv_template' %}" class="button" style="padding: 8px 14px;">
+      ⬇ Download CSV Template (.csv)
+    </a>
+    <a href="{% url 'admin:core_course_changelist' %}" class="button" style="padding: 8px 14px;">
+      ← Back to Courses
+    </a>
+  </div>
+
+  <div class="module aligned" style="padding: 16px; margin-bottom: 20px;">
+    <h2>Step 1: Select University &amp; Upload CSV</h2>
+    <p class="help">
+      Select one university, choose your CSV file (saved from Excel as <strong>CSV UTF-8</strong>), and click <strong>Validate &amp; Preview</strong>.
+      Nothing is saved until every row passes validation and you click <strong>Confirm &amp; Import</strong>.
+      <strong>Leave unknown cells blank</strong> (never type <code>0</code> or <code>N/A</code> for unknown fees or scores).
+    </p>
+    <form method="post" enctype="multipart/form-data" novalidate>
+      {% csrf_token %}
+      <input type="hidden" name="step" value="preview">
+      <fieldset class="module aligned">
+        {% for field in form %}
+          <div class="form-row">
+            {{ field.errors }}
+            <label for="{{ field.id_for_label }}">{{ field.label }}:</label>
+            {{ field }}
+            {% if field.help_text %}
+              <div class="help">{{ field.help_text }}</div>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </fieldset>
+      <div class="submit-row">
+        <input type="submit" value="Validate &amp; Preview CSV" class="default">
+      </div>
+    </form>
+  </div>
+
+  {% if preview %}
+  <div class="module" style="padding: 16px; margin-bottom: 20px;">
+    <h2>Step 2: Validation Preview — {{ selected_university.name }}</h2>
+
+    <div style="display: flex; gap: 14px; flex-wrap: wrap; margin: 12px 0 16px;">
+      <span><strong>Total rows:</strong> {{ preview.summary.total_rows }}</span>
+      <span style="color: #168a72;"><strong>New courses:</strong> {{ preview.summary.create_count }}</span>
+      <span style="color: #2b59c3;"><strong>Updates:</strong> {{ preview.summary.update_count }}</span>
+      <span style="color: {% if preview.summary.error_count %}#ba2121{% else %}#168a72{% endif %};">
+        <strong>Errors:</strong> {{ preview.summary.error_count }}
+      </span>
+      <span style="color: #9a6700;"><strong>Warnings:</strong> {{ preview.summary.warning_count }}</span>
+    </div>
+
+    {% if preview.global_errors %}
+      <ul class="errorlist">
+        {% for err in preview.global_errors %}
+          <li>{{ err }}</li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+
+    {% if preview.file_warnings %}
+      <ul class="messagelist">
+        {% for warn in preview.file_warnings %}
+          <li class="warning">{{ warn }}</li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+
+    {% if preview.rows %}
+    <div style="overflow-x: auto;">
+      <table style="width: 100%; border-collapse: collapse;">
+        <thead>
+          <tr>
+            <th>Row</th>
+            <th>Action</th>
+            <th>Course Name</th>
+            <th>Code</th>
+            <th>Degree</th>
+            <th>Tuition</th>
+            <th>IELTS</th>
+            <th>Min GPA/CGPA</th>
+            <th>Errors &amp; Warnings</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in preview.rows %}
+          <tr style="border-top: 1px solid var(--hairline-color, #ddd); {% if row.errors %}background: rgba(186, 33, 33, 0.08);{% elif row.warnings %}background: rgba(217, 155, 0, 0.07);{% endif %}">
+            <td>{{ row.row_number }}</td>
+            <td>
+              {% if row.action == 'error' %}
+                <strong style="color: #ba2121;">ERROR</strong>
+              {% elif row.action == 'update' %}
+                <strong style="color: #2b59c3;">UPDATE</strong>
+              {% else %}
+                <strong style="color: #168a72;">CREATE</strong>
+              {% endif %}
+            </td>
+            <td>{{ row.course_name|default:"—" }}</td>
+            <td>{{ row.program_code|default:"—" }}</td>
+            <td>{{ row.degree_label|default:"—" }}</td>
+            <td>{{ row.tuition_display }}</td>
+            <td>{{ row.ielts_display }}</td>
+            <td>{{ row.gpa_display }}</td>
+            <td>
+              {% for err in row.errors %}
+                <div style="color: #ba2121; font-weight: 600;">• {{ err }}</div>
+              {% endfor %}
+              {% for warn in row.warnings %}
+                <div style="color: #9a6700;">• {{ warn }}</div>
+              {% endfor %}
+              {% if row.changes %}
+                <div style="font-size: 11px; opacity: 0.85; margin-top: 4px;">
+                  Changes: {{ row.changes|join:"; " }}
+                </div>
+              {% endif %}
+              {% if not row.errors and not row.warnings %}
+                <span style="color: #168a72;">Ready</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    {% if preview.can_import %}
+      <form method="post" style="margin-top: 18px;">
+        {% csrf_token %}
+        <input type="hidden" name="step" value="confirm">
+        <input type="hidden" name="confirm_token" value="{{ confirm_token }}">
+        <div class="submit-row">
+          <input type="submit" value="Confirm &amp; Import {{ preview.summary.total_rows }} Course(s)" class="default">
+        </div>
+      </form>
+    {% else %}
+      <p style="color: #ba2121; font-weight: 600; margin-top: 14px;">
+        Import is blocked until all errors above are fixed and re-uploaded. Nothing was saved to the database.
+      </p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <div class="module" style="padding: 16px;">
+    <h3>Template Columns Reference</h3>
+    <p class="help">
+      Required columns: <code>course_name</code>, <code>degree_level</code> (<code>Bachelor's</code> or <code>Master's</code>).
+      Optional columns: <code>{{ template_columns|join:", " }}</code>.
+    </p>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,18 @@
+{% extends "admin/change_list.html" %}
+{% load i18n %}
+
+{% block object-tools-items %}
+  <li>
+    <a href="{% url 'admin:core_course_csv_template' %}" class="viewsitelink">
+      Download CSV Template
+    </a>
+  </li>
+  {% if has_add_permission %}
+  <li>
+    <a href="{% url 'admin:core_course_import_csv' %}" class="addlink">
+      Import Courses (CSV)
+    </a>
+  </li>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}

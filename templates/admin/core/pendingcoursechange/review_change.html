@@ -1,0 +1,38 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; <a href="{% url 'admin:core_pendingcoursechange_changelist' %}">Pending Updates</a>
+  &rsaquo; Review Change
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+  <div class="module aligned" style="padding: 16px;">
+    <h2>Review Proposed Field Update</h2>
+    <table style="width: 100%; border-collapse: collapse; margin: 14px 0;">
+      <tr><th style="text-align:left; width: 200px; padding: 8px;">University</th><td style="padding: 8px;">{{ change_obj.university.name }}</td></tr>
+      <tr><th style="text-align:left; padding: 8px;">Course</th><td style="padding: 8px;">{{ change_obj.course.name }}</td></tr>
+      <tr><th style="text-align:left; padding: 8px;">Field</th><td style="padding: 8px;"><strong>{{ change_obj.get_field_name_display }}</strong> (<code>{{ change_obj.field_name }}</code>)</td></tr>
+      <tr><th style="text-align:left; padding: 8px;">Old Value</th><td style="padding: 8px;">{{ change_obj.old_value|default:"(blank)" }}</td></tr>
+      <tr><th style="text-align:left; padding: 8px;">Proposed Value</th><td style="padding: 8px; color: #168a72;"><strong>{{ change_obj.proposed_value|default:"(blank)" }}</strong></td></tr>
+      <tr><th style="text-align:left; padding: 8px;">Official Source URL</th><td style="padding: 8px;"><a href="{{ change_obj.source_url }}" target="_blank" rel="noopener noreferrer">{{ change_obj.source_url }} ↗</a></td></tr>
+      <tr><th style="text-align:left; padding: 8px;">Detected At</th><td style="padding: 8px;">{{ change_obj.detected_at }}</td></tr>
+      <tr><th style="text-align:left; padding: 8px;">Extraction Confidence</th><td style="padding: 8px;">{{ change_obj.confidence }}</td></tr>
+      <tr><th style="text-align:left; padding: 8px;">Reason</th><td style="padding: 8px;">{{ change_obj.reason }}</td></tr>
+    </table>
+
+    <form method="post" style="display: flex; gap: 10px; flex-wrap: wrap;">
+      {% csrf_token %}
+      <button type="submit" name="decision" value="approve" class="default" style="padding: 9px 16px;">Approve &amp; Apply</button>
+      <button type="submit" name="decision" value="reject" class="button" style="padding: 9px 16px;">Reject Update</button>
+      <button type="submit" name="decision" value="lock" class="button" style="padding: 9px 16px; color: #ba2121;">Reject &amp; Lock Field</button>
+      <a href="{% url 'admin:core_pendingcoursechange_changelist' %}" class="button" style="padding: 9px 16px;">Cancel</a>
+    </form>
+  </div>
+</div>
+{% endblock %}

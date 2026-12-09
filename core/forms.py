@@ -1,6 +1,6 @@
 from django import forms
 
-from .models import StudentProfile
+from .models import RequirementTemplate, StudentProfile, University
 
 
 class StudentProfileForm(forms.ModelForm):
@@ -118,3 +118,61 @@ class StudentProfileForm(forms.ModelForm):
 
     def clean_email(self):
         return self.cleaned_data['email'].strip().lower()
+
+
+class CourseCSVImportForm(forms.Form):
+    """Admin form for uploading a CSV of courses belonging to one selected University."""
+
+    IMPORT_CREATE_ONLY = 'create_only'
+    IMPORT_UPDATE_EXISTING = 'update_existing'
+    IMPORT_MODE_CHOICES = [
+        (
+            IMPORT_CREATE_ONLY,
+            'Add new courses only (reject duplicates — safest default)',
+        ),
+        (
+            IMPORT_UPDATE_EXISTING,
+            'Explicit Update Mode (create new courses & update matching existing courses; blank cells are preserved)',
+        ),
+    ]
+
+    university = forms.ModelChoiceField(
+        queryset=University.objects.select_related('country').order_by('country__name', 'name'),
+        empty_label='— Select a university —',
+        help_text='All courses in this CSV will be linked to this university.',
+    )
+    csv_file = forms.FileField(
+        label='CSV file',
+        help_text='Upload a .csv file (max 2 MB). Download the CSV template above first.',
+    )
+    import_mode = forms.ChoiceField(
+        choices=IMPORT_MODE_CHOICES,
+        initial=IMPORT_CREATE_ONLY,
+        widget=forms.RadioSelect,
+    )
+    requirement_template = forms.ModelChoiceField(
+        queryset=RequirementTemplate.objects.order_by('degree_level', 'name'),
+        required=False,
+        empty_label='None — use only values from the CSV file',
+        help_text='Optional: fill blank requirement cells from a verified template (only if all rows share those requirements).',
+    )
+
+
+class ApplyRequirementTemplateForm(forms.Form):
+    """Admin bulk-action form to apply a reusable requirement template explicitly."""
+
+    requirement_template = forms.ModelChoiceField(
+        queryset=RequirementTemplate.objects.order_by('degree_level', 'name'),
+        empty_label='— Select a verified requirement template —',
+    )
+    overwrite_existing = forms.BooleanField(
+        required=False,
+        initial=False,
+        label='Overwrite existing non-blank requirements on matching courses',
+        help_text='Leave unchecked to fill ONLY blank fields and never overwrite existing verified values.',
+    )
+    confirm_genuinely_shared = forms.BooleanField(
+        required=True,
+        label='I confirm these selected courses genuinely share this template’s verified admission requirements.',
+    )
+

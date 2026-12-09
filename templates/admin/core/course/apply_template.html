@@ -1,0 +1,62 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; <a href="{% url 'admin:core_course_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+  &rsaquo; Apply Verified Requirement Template
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+  <div class="module aligned" style="padding: 16px;">
+    <h2>Apply Requirement Template to {{ courses|length }} Selected Course(s)</h2>
+    <p class="help">
+      Only apply a template when every selected course genuinely shares the same verified admission criteria.
+      Templates must match the course degree level (Bachelor's or Master's).
+    </p>
+
+    <ul>
+      {% for course in courses %}
+        <li>
+          <strong>{{ course.name }}</strong>
+          ({{ course.university.name }} — {{ course.get_degree_level_display }})
+          {% if course.verification_date %}
+            <span style="color: #9a6700;">[Previously verified: {{ course.verification_date }}]</span>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+
+    <form method="post">
+      {% csrf_token %}
+      <input type="hidden" name="action" value="apply_requirement_template">
+      <input type="hidden" name="apply_confirm" value="1">
+      {% for course in courses %}
+        <input type="hidden" name="{{ action_checkbox_name }}" value="{{ course.pk }}">
+      {% endfor %}
+
+      <fieldset class="module aligned">
+        {% for field in form %}
+          <div class="form-row">
+            {{ field.errors }}
+            <label for="{{ field.id_for_label }}">{{ field.label }}:</label>
+            {{ field }}
+            {% if field.help_text %}
+              <div class="help">{{ field.help_text }}</div>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </fieldset>
+
+      <div class="submit-row">
+        <input type="submit" value="Apply Template to Selected Courses" class="default">
+        <a href="{% url 'admin:core_course_changelist' %}" class="button cancel-link">Cancel</a>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
