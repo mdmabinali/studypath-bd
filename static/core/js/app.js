@@ -647,6 +647,9 @@ async function renderUniversities() {
   get('uniTitle').textContent = 'Study in ' + countryLabel + '.';
   get('uniKicker').textContent = 'EXPLORE / ' + (currentCountry || '').toUpperCase();
   get('universityLevelNote').innerHTML = levelNote() + englishMissingNoticeHtml();
+  get('uniList').innerHTML = `<div class="empty">Loading matching ${escapeHtml(levelText())} universities...</div>`;
+  const pag = get('uniPagination');
+  if (pag) pag.innerHTML = '';
 
   if (uniFetchController) {
     uniFetchController.abort();
@@ -1092,7 +1095,7 @@ function renderAuto() {
         return `
           <button class="uni" data-auto-country="${escapeHtml(country.id)}">
             <div class="unirow">
-              <div class="flag" style="margin:0">${escapeHtml(country.flag)}</div>
+              ${countryFlagHtml(country)}
               <div>
                 <h3>${escapeHtml(country.id)}</h3>
                 <p>${totalCourses} ${levelText()} program(s) across ${countryUnis.length} university(ies)</p>

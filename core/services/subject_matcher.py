@@ -195,8 +195,12 @@ def extract_course_subject_rules(course, academic_requirements=None) -> dict:
             min_duration = req.min_bachelor_duration
         if getattr(req, 'required_modules', ''):
             required_modules.append(req.required_modules)
-        if req.prerequisite_requirements:
-            required_modules.append(req.prerequisite_requirements)
+        if req.prerequisite_requirements and (
+            req.prerequisite_requirements.strip() != (course.academic_background_requirements or '').strip()
+        ):
+            # Only treat as extra module prerequisites if distinct from general degree description
+            if re.search(r'\b(module|programming|calculus|linear algebra|statistics|coursework|credit|unit)\b', req.prerequisite_requirements, re.I):
+                required_modules.append(req.prerequisite_requirements)
         for item in (req.accepted_disciplines or []):
             norm = normalize_subject(str(item))
             val = norm.get('canonical_name') or str(item).strip()

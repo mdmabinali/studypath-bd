@@ -669,7 +669,7 @@ def persist_profile_eligibility_results(profile, evaluated_courses):
                     setattr(existing, k, v)
                 to_update.append(existing)
         if to_create:
-            EligibilityResult.objects.bulk_create(to_create, batch_size=250)
+            EligibilityResult.objects.bulk_create(to_create, batch_size=1000)
         if to_update:
             EligibilityResult.objects.bulk_update(
                 to_update,
@@ -688,7 +688,7 @@ def persist_profile_eligibility_results(profile, evaluated_courses):
                     'assessment_version',
                     'explanation',
                 ],
-                batch_size=250,
+                batch_size=1000,
             )
 
 
