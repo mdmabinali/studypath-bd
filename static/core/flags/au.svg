@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40" role="img" aria-label="Flag of Australia">
+  <defs>
+    <clipPath id="au-uj"><rect x="0" y="0" width="30" height="20"/></clipPath>
+    <polygon id="s7" points="0,-1 0.29,-0.4 0.95,-0.62 0.44,-0.1 0.97,0.22 0.31,0.34 0.43,0.9 0,0.45 -0.43,0.9 -0.31,0.34 -0.97,0.22 -0.44,-0.1 -0.95,-0.62 -0.29,-0.4"/>
+    <polygon id="s5" points="0,-1 0.24,-0.32 0.95,-0.31 0.38,0.12 0.59,0.81 0,0.4 -0.59,0.81 -0.38,0.12 -0.95,-0.31 -0.24,-0.32"/>
+  </defs>
+  <rect width="60" height="40" fill="#012169"/>
+  <g clip-path="url(#au-uj)">
+    <path d="M0,0 L30,20 M30,0 L0,20" stroke="#FFFFFF" stroke-width="4"/>
+    <path d="M0,0 L15,10 M30,20 L15,10 M30,0 L15,10 M0,20 L15,10" stroke="#C8102E" stroke-width="1.6"/>
+    <path d="M15,0 V20 M0,10 H30" stroke="#FFFFFF" stroke-width="6.2"/>
+    <path d="M15,0 V20 M0,10 H30" stroke="#C8102E" stroke-width="3.6"/>
+  </g>
+  <use href="#s7" transform="translate(15,30) scale(4.8)" fill="#FFFFFF"/>
+  <use href="#s7" transform="translate(45,33) scale(2.3)" fill="#FFFFFF"/>
+  <use href="#s7" transform="translate(37.5,17.5) scale(2.3)" fill="#FFFFFF"/>
+  <use href="#s7" transform="translate(45,7) scale(2.3)" fill="#FFFFFF"/>
+  <use href="#s7" transform="translate(52,15) scale(2.3)" fill="#FFFFFF"/>
+  <use href="#s5" transform="translate(48.5,22) scale(1.4)" fill="#FFFFFF"/>
+</svg>

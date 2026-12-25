@@ -186,12 +186,31 @@
           {{ form.bachelor_passing_year }}
           <div class="field-error" data-error-for="bachelor_passing_year">{% if form.bachelor_passing_year.errors %}{{ form.bachelor_passing_year.errors|join:", " }}{% endif %}</div>
         </div>
+        <div class="field field-full subject-field{% if form.bachelor_subject_raw.errors %} has-error{% endif %}">
+          <label for="bachelorSubject">Subject / Major <span class="opt-pill">— Optional</span></label>
+          <div class="subject-combobox">
+            {{ form.bachelor_subject_raw }}
+            <div class="subject-dropdown" id="bachelorSubjectListbox" role="listbox" aria-label="Subject / Major suggestions" hidden></div>
+          </div>
+          <div class="field-hint">Add your Bachelor's subject or major to receive more relevant Master's course recommendations.</div>
+          <div class="field-error" data-error-for="bachelor_subject_raw">{% if form.bachelor_subject_raw.errors %}{{ form.bachelor_subject_raw.errors|join:", " }}{% endif %}</div>
+        </div>
       </div>
-      <div class="ielts-final">
+    </div>
+
+    <div class="optional">
+      <h3>English language proficiency <span style="color:#9aa6bb;font-weight:500">— Optional</span></h3>
+      <p>Enter IELTS Academic, PTE Academic, both, or leave both blank. Recommendations are based on your academic profile.</p>
+      <div class="fields">
         <div class="field{% if form.ielts_overall.errors %} has-error{% endif %}">
-          <label for="ielts">IELTS overall score <span>*</span></label>
+          <label for="ielts">IELTS Academic overall score</label>
           {{ form.ielts_overall }}
           <div class="field-error" data-error-for="ielts_overall">{% if form.ielts_overall.errors %}{{ form.ielts_overall.errors|join:", " }}{% endif %}</div>
+        </div>
+        <div class="field{% if form.pte_overall.errors %} has-error{% endif %}">
+          <label for="pte">PTE Academic overall score</label>
+          {{ form.pte_overall }}
+          <div class="field-error" data-error-for="pte_overall">{% if form.pte_overall.errors %}{{ form.pte_overall.errors|join:", " }}{% endif %}</div>
         </div>
       </div>
     </div>
@@ -233,15 +252,16 @@
 <section class="screen" id="universities">
   <div class="toolbar">
     <button class="back" onclick="go('countries')">← All destinations</button>
-    <input aria-label="Search universities" class="search" id="uniSearch" oninput="renderUniversities()" placeholder="Search universities...">
+    <input aria-label="Search universities" class="search" id="uniSearch" oninput="debouncedUniSearch()" placeholder="Search universities...">
   </div>
   <div class="sectionhead" style="margin-top:10px">
     <span class="eyebrow" id="uniKicker">UNIVERSITIES</span>
     <h2 id="uniTitle">Explore universities.</h2>
-    <p>Browse available sample university profiles. Full university coverage and live QS data require verified data integration.</p>
+    <p>Explore universities ordered by your academic profile and English proficiency. Always verify final criteria on official university pages.</p>
   </div>
   <div id="universityLevelNote"></div>
   <div class="list" id="uniList"></div>
+  <div id="uniPagination"></div>
 </section>
 
 <!-- Screen 6: University Details & Course Listings -->
@@ -272,10 +292,11 @@
   <div class="sectionhead">
     <span class="eyebrow">✧ PERSONALIZED DISCOVERY</span>
     <h2>Your possibilities,<br><span style="color:var(--blue)">all in one place.</span></h2>
-    <p>Explore sample programs grouped by country. Matching depends on verified program requirements and is not available in this UI-only prototype.</p>
+    <p>Explore programs across six study destinations tailored to your academic profile, IELTS/PTE scores, and official course criteria.</p>
   </div>
   <div id="autoContent"></div>
 </section>
 
 {{ catalog_data|json_script:"study-catalog-data" }}
+{{ subject_suggestions|json_script:"study-subject-suggestions" }}
 {% endblock %}

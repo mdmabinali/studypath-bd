@@ -1,3 +1,4 @@
+from datetime import date
 import uuid
 
 from django.contrib import admin, messages
@@ -28,25 +29,43 @@ from .csv_import import (
 )
 from .forms import ApplyRequirementTemplateForm, CourseCSVImportForm
 from .models import (
+    AcademicRequirement,
     ApprovedCourseChange,
+    Campus,
     Country,
+    CountryDiscoveryCoverage,
     Course,
     CourseChangeHistory,
     CourseFieldChange,
+    CourseIntake,
     CourseSyncDraft,
+    CrawlQueueTask,
+    DiscoveryJob,
+    EligibilityResult,
+    EnglishRequirement,
+    Faculty,
     FailedWebsiteCheck,
+    FieldProvenance,
     FieldSyncPolicy,
     LockedFieldPolicy,
+    MoiPolicy,
+    OfficialSource,
     POLICY_LOCKED,
+    SynchronizationJob,
+    TuitionFee,
+    UniversityRanking,
     POLICY_REQUIRE_APPROVAL,
     PendingCourseChange,
     RejectedCourseChange,
     RequirementTemplate,
+    Scholarship,
     SourceCheckLog,
     SourceSyncRun,
     StudentProfile,
+    SubjectTaxonomy,
     SyncSettings,
     University,
+    UniversityAlias,
 )
 
 
@@ -180,16 +199,32 @@ class UniversityAdmin(admin.ModelAdmin):
     prepopulated_fields = {'slug': ('name',)}
     readonly_fields = ('last_sync_at', 'last_sync_status', 'created_at', 'updated_at')
     inlines = [UniversityFieldPolicyInline, CourseInline]
-    actions = ('sync_selected_universities_now',)
+    actions = ('sync_selected_universities_now', 'mark_universities_verified')
     fieldsets = (
         ('Quick Setup (Required: Country, Name, Official Website)', {
-            'fields': ('country', 'name', 'slug', 'official_website', 'course_catalogue_url', 'campus_location'),
+            'fields': (
+                'country',
+                'name',
+                'slug',
+                'logo_url',
+                'official_website',
+                'admission_website',
+                'course_catalogue_url',
+                ('campus_location', 'city', 'state_province'),
+            ),
         }),
         ('Auto-Discovery & Daily Sync Settings', {
-            'fields': ('sync_update_policy', 'auto_sync_enabled', 'last_sync_status', 'last_sync_at'),
+            'fields': ('adapter_key', 'sync_update_policy', 'auto_sync_enabled', 'last_sync_status', 'last_sync_at'),
         }),
         ('QS Ranking & Verification', {
-            'fields': ('qs_ranking', 'qs_ranking_year', 'last_verified_date', 'is_demo', 'is_active'),
+            'fields': (
+                ('qs_ranking', 'qs_ranking_year'),
+                ('qs_source_url', 'qs_last_checked_at'),
+                ('official_domain', 'recognition_status'),
+                'last_verified_date',
+                'is_demo',
+                'is_active',
+            ),
         }),
         ('Timestamps', {
             'fields': ('created_at', 'updated_at'),
@@ -217,6 +252,17 @@ class UniversityAdmin(admin.ModelAdmin):
     def import_courses_link(self, obj):
         url = f"{reverse('admin:core_course_import_csv')}?university={obj.pk}"
         return format_html('<a class="button" href="{}">Import CSV</a>', url)
+
+    @admin.action(description='Mark selected universities as Verified (Non-Demo)')
+    def mark_universities_verified(self, request, queryset):
+        if not self.has_change_permission(request):
+            raise PermissionDenied
+        updated = queryset.update(is_demo=False, last_verified_date=date.today())
+        self.message_user(
+            request,
+            f'{updated} university record(s) marked as Verified.',
+            level=messages.SUCCESS,
+        )
 
     @admin.action(description='Sync Now (Discover & check selected universities)')
     def sync_selected_universities_now(self, request, queryset):
@@ -319,7 +365,7 @@ class RequirementTemplateAdmin(admin.ModelAdmin):
         ('Verified Admission Requirements', {
             'fields': (
                 ('min_gpa_cgpa', 'grading_scale'),
-                'min_ielts_overall',
+                ('min_ielts_overall', 'ielts_test_type'),
                 ('min_ielts_listening', 'min_ielts_reading', 'min_ielts_writing', 'min_ielts_speaking'),
                 'academic_background_requirements',
             ),
@@ -347,8 +393,11 @@ class CourseAdmin(admin.ModelAdmin):
         'tuition_fee',
         'currency',
         'min_ielts_overall',
+        'min_pte_overall',
+        'moi_policy',
         'sync_update_policy',
         'is_approved',
+        'is_verified',
         'source_check_missing',
         'is_demo',
         'is_active',
@@ -356,7 +405,9 @@ class CourseAdmin(admin.ModelAdmin):
     )
     list_filter = (
         'is_approved',
+        'is_verified',
         'degree_level',
+        'moi_policy',
         'sync_update_policy',
         'university__country',
         'university',
@@ -386,26 +437,48 @@ class CourseAdmin(admin.ModelAdmin):
     )
     fieldsets = (
         ('Program Basics', {
-            'fields': ('university', ('name', 'program_code'), 'degree_level', ('duration', 'campus', 'intake')),
+            'fields': (
+                'university',
+                ('name', 'program_code'),
+                ('degree_level', 'faculty_department', 'study_mode'),
+                'course_overview',
+                ('duration', 'campus', 'intake'),
+                ('application_opening_date', 'application_deadline'),
+            ),
         }),
         ('Tuition & Scholarships', {
-            'fields': (('tuition_fee', 'currency'), ('tuition_academic_year', 'tuition_fee_period'), 'scholarship_details'),
-        }),
-        ('Admission Requirements (Leave blank if unknown)', {
             'fields': (
+                ('tuition_fee', 'currency'),
+                ('tuition_academic_year', 'tuition_fee_period'),
+                ('total_program_fee', 'tuition_source_url'),
+                'additional_mandatory_fees',
+                'scholarship_details',
+                'scholarship_source_url',
+            ),
+        }),
+        ('Admission & English Requirements (Leave blank if unknown)', {
+            'fields': (
+                ('min_ssc_gpa', 'min_hsc_gpa', 'min_bachelor_cgpa'),
                 ('min_gpa_cgpa', 'grading_scale'),
-                'min_ielts_overall',
+                ('min_ielts_overall', 'ielts_test_type'),
                 ('min_ielts_listening', 'min_ielts_reading', 'min_ielts_writing', 'min_ielts_speaking'),
+                ('min_pte_overall', 'min_pte_band_notes'),
+                ('moi_policy', 'moi_source_url'),
+                'moi_notes',
                 'academic_background_requirements',
+                'subject_prerequisites',
+                'additional_requirements',
                 'requirement_template',
             ),
         }),
         ('Source, Sync Control & Approval Status', {
             'fields': (
                 'official_source_url',
+                ('entry_requirements_source_url', 'english_requirements_source_url'),
+                'application_portal_url',
                 'verification_date',
                 'sync_update_policy',
-                ('is_approved', 'is_active', 'is_demo'),
+                ('is_approved', 'is_verified', 'is_active', 'is_demo'),
                 ('source_check_missing', 'last_checked_at'),
             ),
         }),
@@ -516,7 +589,7 @@ class CourseAdmin(admin.ModelAdmin):
     def mark_courses_verified_non_demo(self, request, queryset):
         if not self.has_change_permission(request):
             raise PermissionDenied
-        updated = queryset.update(is_demo=False)
+        updated = queryset.update(is_demo=False, is_verified=True, verification_date=date.today())
         self.message_user(
             request,
             f'{updated} course(s) marked as Non-Demo. Confirm official source links are filled.',
@@ -1084,6 +1157,129 @@ class SourceCheckLogAdmin(admin.ModelAdmin):
         return False
 
 
+@admin.register(CountryDiscoveryCoverage)
+class CountryDiscoveryCoverageAdmin(admin.ModelAdmin):
+    list_display = (
+        'country',
+        'discovered_university_count',
+        'verified_domain_count',
+        'universities_with_courses_count',
+        'bachelors_universities_count',
+        'masters_universities_count',
+        'bachelors_courses_count',
+        'masters_courses_count',
+        'courses_total_count',
+        'verified_logos_count',
+        'qs_matched_count',
+        'courses_with_tuition_count',
+        'courses_with_ielts_count',
+        'courses_with_pte_count',
+        'last_reconciled_at',
+    )
+    readonly_fields = ('last_reconciled_at',)
+    actions = ('reconcile_selected_countries', 'discover_selected_countries_now')
+
+    @admin.action(description='Reconcile discovery coverage stats for selected countries')
+    def reconcile_selected_countries(self, request, queryset):
+        from .source_adapters import reconcile_country_university_coverage
+
+        for item in queryset.select_related('country'):
+            reconcile_country_university_coverage(item.country)
+        self.message_user(
+            request,
+            f'Reconciled discovery coverage for {queryset.count()} country record(s).',
+            level=messages.SUCCESS,
+        )
+
+    @admin.action(description='Run official university discovery for selected countries')
+    def discover_selected_countries_now(self, request, queryset):
+        if not self.has_change_permission(request):
+            raise PermissionDenied
+        from .services.university_discovery import UniversityDiscoveryService
+
+        service = UniversityDiscoveryService()
+        for item in queryset.select_related('country'):
+            job = service.discover_country(item.country)
+            self.message_user(
+                request,
+                f'{item.country.name}: {job.report_notes}',
+                level=messages.SUCCESS if job.status == job.STATUS_SUCCESS else messages.WARNING,
+            )
+
+
+@admin.register(UniversityAlias)
+class UniversityAliasAdmin(admin.ModelAdmin):
+    list_display = ('alias_name', 'university', 'normalized_alias', 'created_at')
+    search_fields = ('alias_name', 'university__name')
+    list_select_related = ('university',)
+    readonly_fields = ('normalized_alias', 'created_at')
+
+
+@admin.register(DiscoveryJob)
+class DiscoveryJobAdmin(admin.ModelAdmin):
+    list_display = (
+        'country',
+        'source_name',
+        'status',
+        'authoritative_total',
+        'created_count',
+        'updated_count',
+        'duplicate_count',
+        'failed_count',
+        'started_at',
+    )
+    list_filter = ('status', 'country')
+    search_fields = ('country__name', 'source_name', 'report_notes')
+    readonly_fields = [f.name for f in DiscoveryJob._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+
+@admin.register(Campus)
+class CampusAdmin(admin.ModelAdmin):
+    list_display = ('name', 'university', 'city', 'state_province', 'is_main')
+    list_filter = ('is_main', 'university__country')
+    search_fields = ('name', 'city', 'state_province', 'university__name')
+    list_select_related = ('university', 'university__country')
+
+
+@admin.register(Scholarship)
+class ScholarshipAdmin(admin.ModelAdmin):
+    list_display = (
+        'name',
+        'university',
+        'course',
+        'amount_or_percentage',
+        'min_gpa_cgpa',
+        'deadline',
+        'verification_date',
+        'is_active',
+    )
+    list_filter = ('is_active', 'university__country', 'university')
+    search_fields = ('name', 'university__name', 'course__name', 'eligibility_criteria', 'benefits')
+    list_select_related = ('university', 'course')
+
+
+@admin.register(EligibilityResult)
+class EligibilityResultAdmin(admin.ModelAdmin):
+    list_display = (
+        'student_profile',
+        'course',
+        'overall_status',
+        'academic_status',
+        'english_status',
+        'scholarship_status',
+        'evaluated_at',
+    )
+    list_filter = ('overall_status', 'academic_status', 'english_status')
+    search_fields = ('student_profile__first_name', 'student_profile__last_name', 'course__name')
+    readonly_fields = [f.name for f in EligibilityResult._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+
 @admin.register(StudentProfile)
 class StudentProfileAdmin(admin.ModelAdmin):
     list_display = (
@@ -1094,9 +1290,108 @@ class StudentProfileAdmin(admin.ModelAdmin):
         'ssc_gpa',
         'hsc_gpa',
         'ielts_overall',
+        'pte_overall',
         'bachelor_cgpa',
+        'bachelor_subject_normalized',
         'updated_at',
     )
     list_filter = ('ssc_passing_year', 'hsc_passing_year', 'bachelor_passing_year')
-    search_fields = ('first_name', 'last_name', 'email', 'mobile')
+    search_fields = ('first_name', 'last_name', 'email', 'mobile', 'bachelor_subject_raw', 'bachelor_subject_normalized')
+    readonly_fields = ('bachelor_subject_updated_at', 'created_at', 'updated_at')
+
+
+@admin.register(SubjectTaxonomy)
+class SubjectTaxonomyAdmin(admin.ModelAdmin):
+    list_display = ('canonical_name', 'discipline', 'parent_discipline', 'is_active', 'display_order')
+    list_filter = ('discipline', 'is_active')
+    search_fields = ('canonical_name', 'slug', 'abbreviations', 'synonyms')
+    prepopulated_fields = {'slug': ('canonical_name',)}
+
+
+@admin.register(FieldProvenance)
+class FieldProvenanceAdmin(admin.ModelAdmin):
+    list_display = ('course', 'university', 'field_name', 'confidence_score', 'extraction_method', 'verification_status', 'last_verified_at')
+    list_filter = ('field_name', 'extraction_method', 'verification_status')
+    search_fields = ('course__name', 'university__name', 'source_url', 'evidence_excerpt')
     readonly_fields = ('created_at', 'updated_at')
+
+
+@admin.register(CrawlQueueTask)
+class CrawlQueueTaskAdmin(admin.ModelAdmin):
+    list_display = ('id', 'university', 'country', 'task_type', 'status', 'priority', 'attempts', 'max_attempts', 'next_retry_at', 'updated_at')
+    list_filter = ('status', 'task_type', 'country')
+    search_fields = ('university__name', 'country__name', 'last_error')
+    readonly_fields = ('created_at', 'updated_at', 'started_at', 'finished_at')
+    actions = ['requeue_failed_tasks']
+
+    @admin.action(description='Resume / re-queue selected failed or blocked tasks')
+    def requeue_failed_tasks(self, request, queryset):
+        updated = queryset.update(
+            status=CrawlQueueTask.STATUS_PENDING,
+            next_retry_at=timezone.now(),
+            last_error='',
+        )
+        self.message_user(request, f'Re-queued {updated} crawl queue task(s) for retry.')
+
+
+@admin.register(OfficialSource)
+class OfficialSourceAdmin(admin.ModelAdmin):
+    list_display = ('university', 'source_type', 'source_url', 'http_status', 'verification_status', 'last_checked_at')
+    list_filter = ('source_type', 'verification_status', 'http_status')
+    search_fields = ('university__name', 'source_url', 'page_title')
+
+
+@admin.register(SynchronizationJob)
+class SynchronizationJobAdmin(admin.ModelAdmin):
+    list_display = ('university', 'synchronization_type', 'change_detected', 'changed_fields', 'processing_status', 'started_at')
+    list_filter = ('change_detected', 'processing_status', 'synchronization_type')
+    search_fields = ('university__name', 'changed_fields', 'error_message')
+    readonly_fields = [f.name for f in SynchronizationJob._meta.fields]
+
+
+@admin.register(UniversityRanking)
+class UniversityRankingAdmin(admin.ModelAdmin):
+    list_display = ('university', 'ranking_provider', 'ranking_edition', 'rank_display_value', 'world_rank', 'ranking_status', 'last_verified_at')
+    list_filter = ('ranking_provider', 'ranking_edition', 'ranking_status')
+    search_fields = ('university__name', 'rank_display_value')
+
+
+@admin.register(AcademicRequirement)
+class AcademicRequirementAdmin(admin.ModelAdmin):
+    list_display = ('course', 'applicant_country', 'qualification_level', 'minimum_gpa', 'maximum_gpa_scale', 'verification_status')
+    list_filter = ('applicant_country', 'qualification_level', 'verification_status')
+    search_fields = ('course__name', 'supporting_text')
+
+
+@admin.register(EnglishRequirement)
+class EnglishRequirementAdmin(admin.ModelAdmin):
+    list_display = ('course', 'university', 'test_type', 'minimum_overall_score', 'verification_status')
+    list_filter = ('test_type', 'verification_status')
+    search_fields = ('course__name', 'university__name', 'supporting_text')
+
+
+@admin.register(MoiPolicy)
+class MoiPolicyAdmin(admin.ModelAdmin):
+    list_display = ('university', 'course', 'accepted', 'applicant_country', 'verification_status')
+    list_filter = ('accepted', 'applicant_country', 'verification_status')
+    search_fields = ('university__name', 'course__name', 'conditions')
+
+
+@admin.register(TuitionFee)
+class TuitionFeeAdmin(admin.ModelAdmin):
+    list_display = ('course', 'applicant_category', 'currency', 'annual_fee', 'fee_type', 'academic_year', 'verification_status')
+    list_filter = ('currency', 'fee_type', 'academic_year')
+    search_fields = ('course__name', 'supporting_text')
+
+
+@admin.register(CourseIntake)
+class CourseIntakeAdmin(admin.ModelAdmin):
+    list_display = ('course', 'intake_name', 'application_deadline', 'duration_value', 'is_expired', 'verification_status')
+    list_filter = ('is_expired', 'verification_status')
+    search_fields = ('course__name', 'intake_name')
+
+
+@admin.register(Faculty)
+class FacultyAdmin(admin.ModelAdmin):
+    list_display = ('faculty_name', 'department_name', 'university')
+    search_fields = ('faculty_name', 'department_name', 'university__name')

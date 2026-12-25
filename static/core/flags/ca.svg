@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 40" role="img" aria-label="Flag of Canada">
+  <rect width="64" height="40" fill="#FFFFFF"/>
+  <rect width="16" height="40" fill="#D80621"/>
+  <rect x="48" width="16" height="40" fill="#D80621"/>
+  <path fill="#D80621" d="M32 6 L34.2 10.6 L37.8 9.2 L36.6 15.8 L41.5 13.6 L41 16 L45.2 17 L43.4 20.4 L45.4 22.2 L38.6 25.4 L39.4 27.6 L32.8 26.8 L33 34 H31 L31.2 26.8 L24.6 27.6 L25.4 25.4 L18.6 22.2 L20.6 20.4 L18.8 17 L23 16 L22.5 13.6 L27.4 15.8 L26.2 9.2 L29.8 10.6 Z"/>
+</svg>

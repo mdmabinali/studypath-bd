@@ -1257,21 +1257,44 @@ button {
 }
 
 #countries .flag-shape {
+  position: relative;
+  z-index: 1;
   width: 93px;
-  height: 85px;
-  border-radius: 23px;
+  height: 66px;
+  border-radius: 18px;
   display: grid;
   place-items: center;
   flex: 0 0 auto;
-  font-size: 66px;
+  font-size: 38px;
   line-height: 1;
-  background: linear-gradient(155deg, #fff, #eef3ff);
-  border: 3px solid #fff;
+  background: #fff;
+  border: 2px solid #fff;
   box-shadow: 0 0 0 1px #dae4fb, 0 9px 19px rgba(55, 87, 156, .14);
   overflow: hidden;
 }
 
+#countries .flag-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+#countries .destination-landmark {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+  width: 58px;
+  height: 52px;
+  color: #365aa0;
+  opacity: .075;
+  pointer-events: none;
+  z-index: 0;
+}
+
 #countries .destination-copy {
+  position: relative;
+  z-index: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1641,11 +1664,11 @@ button {
 }
 
 #countries .flag-shape {
-  width: 101px;
-  height: 91px;
-  font-size: 70px;
-  border-radius: 26px;
-  border: 3px solid white;
+  width: 96px;
+  height: 68px;
+  font-size: 38px;
+  border-radius: 18px;
+  border: 2px solid white;
   box-shadow: 0 0 0 1px #dce4f5, 0 8px 18px #6078ab2b;
   z-index: 1;
 }
@@ -1689,9 +1712,9 @@ button {
 
   #countries .flag-shape {
     width: 78px;
-    height: 73px;
-    font-size: 55px;
-    border-radius: 20px;
+    height: 54px;
+    font-size: 32px;
+    border-radius: 14px;
   }
 
   #countries .destination-name {
@@ -1709,9 +1732,9 @@ button {
   }
 
   #countries .flag-shape {
-    width: 85px;
-    height: 78px;
-    font-size: 60px;
+    width: 84px;
+    height: 58px;
+    font-size: 34px;
   }
 }
 
@@ -1740,8 +1763,8 @@ button {
 
   #countries .flag-shape {
     width: 76px;
-    height: 72px;
-    font-size: 55px;
+    height: 54px;
+    font-size: 32px;
   }
 
   #countries .destination-name {
@@ -1895,4 +1918,302 @@ button {
   text-decoration: underline;
   word-break: break-word;
 }
+
+/* Eligibility Engine, Course Sections & Official Sources (preserving StudyPath design) */
+.unilogo img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.elig-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: .01em;
+}
+
+.elig-eligible {
+  background: #e6f7f2;
+  color: #10735d;
+  border: 1px solid #bde8dc;
+}
+
+.elig-potentially_eligible {
+  background: #eff4ff;
+  color: #254ec9;
+  border: 1px solid #d4e2ff;
+}
+
+.elig-not_eligible {
+  background: #fff2f3;
+  color: #b42c37;
+  border: 1px solid #f5ccd0;
+}
+
+.elig-insufficient_information {
+  background: #f5f6fa;
+  color: #5b6a84;
+  border: 1px solid #dde3ef;
+}
+
+.english-notice {
+  background: #f5f8ff;
+  border: 1px solid #d9e5ff;
+  color: #27447f;
+  border-radius: 13px;
+  padding: 12px 16px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  margin: 0 0 18px;
+}
+
+.course-group {
+  margin-top: 22px;
+}
+
+.course-group-title {
+  font-size: 14px;
+  font-weight: 800;
+  color: #1e335a;
+  margin: 0 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.elig-panel {
+  border-radius: 16px;
+  padding: 18px 20px;
+  margin: 18px 0;
+  border: 1px solid #e0e8f8;
+  background: #f8fbff;
+}
+
+.elig-reasons {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #314568;
+}
+
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 12px;
+  font-size: 12.5px;
+}
+
+.compare-table th,
+.compare-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid #e7edf8;
+}
+
+.compare-table th {
+  color: #6b7b96;
+  font-weight: 700;
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.course-section {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid #ecf1fa;
+}
+
+.course-section h3 {
+  font-size: 14px;
+  margin: 0 0 12px;
+  color: #162a4c;
+}
+
+.source-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.source-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid #dbe5f9;
+  background: #f7faff;
+  color: #2651d1;
+  font-size: 12px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.source-chip:hover {
+  background: #eef4ff;
+  border-color: #a8c0fb;
+}
+
+.scholarship-card {
+  border: 1px solid #e4ebf8;
+  background: #fbfcff;
+  border-radius: 13px;
+  padding: 13px 15px;
+  margin-bottom: 10px;
+}
+
+.scholarship-card h4 {
+  margin: 0 0 5px;
+  font-size: 13.5px;
+  color: #142748;
+}
+
+.scholarship-card p {
+  margin: 3px 0;
+  font-size: 12.5px;
+  color: #4f5f7a;
+  line-height: 1.5;
+}
+
+.pagination-bar {
+  margin-top: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pagination-info {
+  font-size: 13px;
+  color: #5b6b87;
+  font-weight: 600;
+}
+
+.pagination-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.pagination-btn {
+  padding: 9px 15px;
+  border-radius: 10px;
+  border: 1px solid #d5e0f4;
+  background: #ffffff;
+  color: #1f3d7a;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.pagination-btn:hover:not(:disabled) {
+  background: #eef4ff;
+  border-color: #a8c0fb;
+}
+
+.pagination-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Subject / Major searchable combobox & explainable matching pills */
+.field-full {
+  grid-column: 1 / -1;
+}
+
+.field label span.opt-pill {
+  color: #9aa6bb;
+  font-weight: 500;
+}
+
+.field-hint {
+  font-size: 12px;
+  color: #7c8aa4;
+  line-height: 1.45;
+  margin-top: -2px;
+}
+
+.subject-combobox {
+  position: relative;
+  width: 100%;
+}
+
+.subject-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  max-height: 260px;
+  overflow-y: auto;
+  background: #ffffff;
+  border: 1px solid #d5e0f4;
+  border-radius: 12px;
+  box-shadow: 0 14px 32px rgba(24, 48, 96, 0.14);
+  z-index: 40;
+  padding: 6px;
+}
+
+.subject-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #21375f;
+  text-align: left;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.subject-option:hover,
+.subject-option.is-active {
+  background: #eef4ff;
+  color: #1f48bf;
+}
+
+.subject-option-disc {
+  font-size: 11px;
+  font-weight: 600;
+  color: #6f809e;
+  white-space: nowrap;
+}
+
+.subject-match-pill {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #eef4ff;
+  color: #264ec9;
+  border: 1px solid #d4e2ff;
+}
+
+.subject-match-pill.is-unmet {
+  background: #fff3f3;
+  color: #b42318;
+  border-color: #f6d0d0;
+}
+
+.subject-match-pill.is-neutral {
+  background: #f3f6fb;
+  color: #4f6180;
+  border-color: #dde5f2;
+}
+
 

@@ -25,3 +25,9 @@ local_settings.py
 .DS_Store
 Thumbs.db
 *.log
+
+# Vercel local link metadata
+.vercel/
+
+.vercel
+.env*

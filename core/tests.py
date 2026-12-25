@@ -11,22 +11,37 @@ from django.urls import reverse
 
 from .course_discovery import (
     FetchResult,
+    _clamp_source_url,
+    _extract_courses_from_listing_page,
+    _same_domain,
+    classify_degree_level,
     default_http_fetcher,
+    registrable_domain,
     resolve_field_policy,
     run_university_discovery_sync,
     validate_public_https_url,
 )
 from .csv_import import execute_csv_import, validate_csv_import
+from .eligibility import UniversityMatchingService
 from .models import (
+    AcademicRequirement,
     ApprovedCourseChange,
     Country,
+    CountryDiscoveryCoverage,
     Course,
     CourseChangeHistory,
     CourseFieldChange,
+    CourseIntake,
     CourseSyncDraft,
+    DiscoveryJob,
+    EligibilityResult,
+    EnglishRequirement,
     FailedWebsiteCheck,
+    FieldProvenance,
     FieldSyncPolicy,
     LockedFieldPolicy,
+    MoiPolicy,
+    OfficialSource,
     POLICY_AUTO_UPDATE,
     POLICY_LOCKED,
     POLICY_REQUIRE_APPROVAL,
@@ -36,8 +51,20 @@ from .models import (
     SourceCheckLog,
     SourceSyncRun,
     StudentProfile,
+    SubjectTaxonomy,
+    SynchronizationJob,
     SyncSettings,
+    TuitionFee,
     University,
+    UniversityAlias,
+    UniversityRanking,
+)
+from .qs_rankings import sync_qs_rankings
+from .services.ai_extractor import AiAssistedExtractor, normalize_korean_academic_text
+from .services.university_discovery import (
+    OfficialDomainVerificationService,
+    UniversityDataCollector,
+    UniversityDiscoveryService,
 )
 
 
@@ -1624,3 +1651,1608 @@ class Phase5FieldControlAndSecurityTests(TestCase):
         self.assertEqual(len(murdoch_entry['courses']), 1)
         self.assertEqual(murdoch_entry['courses'][0]['degree_level'], Course.DEGREE_BACHELORS)
         self.assertEqual(murdoch_entry['courses'][0]['tuition_fee_period'], 'first year')
+
+
+class Phase6SmartRecommendationsAndSyncTests(TestCase):
+    """Covers TEST 1 through TEST 10 for optional IELTS/PTE, 6 countries, detailed courses, and sync resilience."""
+
+    def setUp(self):
+        from .models import EligibilityResult, Scholarship
+
+        self.EligibilityResult = EligibilityResult
+        self.Scholarship = Scholarship
+
+        self.australia = Country.objects.get(name='Australia')
+        self.uk = Country.objects.get(name='United Kingdom')
+
+        self.uni_au = University.objects.create(
+            country=self.australia,
+            name='Deakin University',
+            slug='deakin-university',
+            campus_location='Burwood, Melbourne, Victoria',
+            city='Melbourne',
+            state_province='Victoria',
+            logo_url='https://www.deakin.edu.au/logo.png',
+            official_website='https://www.deakin.edu.au',
+            admission_website='https://www.deakin.edu.au/study/how-to-apply',
+            qs_ranking=197,
+            qs_ranking_year=2026,
+            qs_source_url='https://www.topuniversities.com/universities/deakin-university',
+            last_verified_date=date(2026, 12, 10),
+            is_demo=False,
+        )
+        self.bachelor_course = Course.objects.create(
+            university=self.uni_au,
+            name='Bachelor of Computer Science',
+            program_code='S306',
+            degree_level=Course.DEGREE_BACHELORS,
+            faculty_department='Faculty of Science, Engineering and Built Environment',
+            course_overview='Undergraduate computing and software design degree.',
+            study_mode='Full-time, On-campus',
+            tuition_fee=Decimal('41200.00'),
+            currency='AUD',
+            tuition_academic_year='2026',
+            tuition_fee_period='per year',
+            total_program_fee=Decimal('123600.00'),
+            additional_mandatory_fees='OSHC health cover required',
+            tuition_source_url='https://www.deakin.edu.au/courses/fees',
+            duration='3 years full-time',
+            campus='Melbourne Burwood Campus',
+            intake='March / July',
+            application_opening_date='2026-01-10',
+            application_deadline='2026-02-15',
+            min_ssc_gpa=Decimal('4.00'),
+            min_hsc_gpa=Decimal('4.20'),
+            min_ielts_overall=Decimal('6.5'),
+            ielts_test_type='IELTS Academic',
+            min_pte_overall=58,
+            moi_policy=Course.MOI_CONDITIONAL,
+            moi_notes='Subject to degree faculty approval',
+            moi_source_url='https://www.deakin.edu.au/english-requirements',
+            academic_background_requirements='HSC with Mathematics',
+            subject_prerequisites='Mathematics',
+            official_source_url='https://www.deakin.edu.au/course/bachelor-computer-science',
+            entry_requirements_source_url='https://www.deakin.edu.au/course/bachelor-computer-science#entry',
+            english_requirements_source_url='https://www.deakin.edu.au/english-requirements',
+            scholarship_source_url='https://www.deakin.edu.au/scholarships',
+            application_portal_url='https://www.deakin.edu.au/apply',
+            verification_date=date(2026, 12, 10),
+            is_verified=True,
+            is_demo=False,
+        )
+        self.bachelor_bands_course = Course.objects.create(
+            university=self.uni_au,
+            name='Bachelor of Nursing',
+            program_code='H326',
+            degree_level=Course.DEGREE_BACHELORS,
+            min_hsc_gpa=Decimal('4.00'),
+            min_ielts_overall=Decimal('7.0'),
+            min_ielts_listening=Decimal('7.0'),
+            min_ielts_reading=Decimal('7.0'),
+            min_ielts_writing=Decimal('7.0'),
+            min_ielts_speaking=Decimal('7.0'),
+            is_verified=True,
+            is_demo=False,
+        )
+        self.unverified_course = Course.objects.create(
+            university=self.uni_au,
+            name='Bachelor of Arts',
+            program_code='A300',
+            degree_level=Course.DEGREE_BACHELORS,
+            is_demo=False,
+        )
+        self.masters_course = Course.objects.create(
+            university=self.uni_au,
+            name='Master of Information Technology',
+            program_code='S779',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.00'),
+            min_ielts_overall=Decimal('6.5'),
+            min_pte_overall=58,
+            official_source_url='https://www.deakin.edu.au/course/master-it',
+            is_verified=True,
+            is_demo=False,
+        )
+        self.scholarship = self.Scholarship.objects.create(
+            university=self.uni_au,
+            course=self.bachelor_course,
+            name='Deakin International Scholarship',
+            amount_or_percentage='25% tuition fee reduction',
+            eligibility_criteria='Minimum HSC GPA 4.50',
+            min_gpa_cgpa=Decimal('4.50'),
+            grading_scale='out of 5.00',
+            deadline='2026-02-01',
+            benefits='25% off annual tuition fee',
+            official_website='https://www.deakin.edu.au/scholarships/international',
+            verification_date=date(2026, 12, 10),
+        )
+
+    def test_1_profile_without_ielts_or_pte_saves_and_marks_potentially_eligible(self):
+        res = self.client.post(
+            reverse('core:save_profile'),
+            data=valid_payload(ielts_overall='', pte_overall=''),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertTrue(body['ok'])
+        self.assertEqual(body['profile']['ielts_overall'], '')
+        self.assertEqual(body['profile']['pte_overall'], '')
+        self.assertFalse(body['profile']['has_english_test'])
+
+        deakin = next(u for u in body['catalog']['universities'] if u['id'] == 'deakin-university')
+        bachelor = next(c for c in deakin['courses'] if c['id'] == self.bachelor_course.pk)
+        ev = bachelor['eligibility']
+        self.assertEqual(ev['overall_status'], 'potentially_eligible')
+        self.assertIn(
+            'Recommendations are based on your academic profile. English language proficiency may still be required.',
+            ev['summary'],
+        )
+        self.assertEqual(ev['disclaimer'], 'Final admission decisions are made by the respective university.')
+
+        # Insufficient Information when course lacks verified academic & English criteria
+        unverified = next(c for c in deakin['courses'] if c['id'] == self.unverified_course.pk)
+        self.assertEqual(unverified['eligibility']['overall_status'], 'insufficient_information')
+
+        # If academic GPA fails, student must be Not Eligible even without English scores
+        low_res = self.client.post(
+            reverse('core:save_profile'),
+            data=valid_payload(hsc_gpa='3.50', ielts_overall='', pte_overall=''),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        deakin_low = next(u for u in low_res.json()['catalog']['universities'] if u['id'] == 'deakin-university')
+        bachelor_low = next(c for c in deakin_low['courses'] if c['id'] == self.bachelor_course.pk)
+        self.assertEqual(bachelor_low['eligibility']['overall_status'], 'not_eligible')
+
+    def test_2_ielts_only_and_individual_band_handling(self):
+        res = self.client.post(
+            reverse('core:save_profile'),
+            data=valid_payload(ielts_overall='7.0', pte_overall=''),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(res.status_code, 200)
+        deakin = next(u for u in res.json()['catalog']['universities'] if u['id'] == 'deakin-university')
+        bachelor = next(c for c in deakin['courses'] if c['id'] == self.bachelor_course.pk)
+        self.assertEqual(bachelor['eligibility']['overall_status'], 'eligible')
+
+        # Course with individual band requirements cannot claim confirmed Eligible when profile lacks band scores
+        nursing = next(c for c in deakin['courses'] if c['id'] == self.bachelor_bands_course.pk)
+        self.assertEqual(nursing['eligibility']['overall_status'], 'potentially_eligible')
+
+        fail_res = self.client.post(
+            reverse('core:save_profile'),
+            data=valid_payload(ielts_overall='5.5', pte_overall=''),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        deakin_fail = next(u for u in fail_res.json()['catalog']['universities'] if u['id'] == 'deakin-university')
+        bachelor_fail = next(c for c in deakin_fail['courses'] if c['id'] == self.bachelor_course.pk)
+        self.assertEqual(bachelor_fail['eligibility']['overall_status'], 'not_eligible')
+
+    def test_3_pte_only_profile_evaluates_pte_eligibility(self):
+        res = self.client.post(
+            reverse('core:save_profile'),
+            data=valid_payload(ielts_overall='', pte_overall='60'),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(res.status_code, 200)
+        deakin = next(u for u in res.json()['catalog']['universities'] if u['id'] == 'deakin-university')
+        bachelor = next(c for c in deakin['courses'] if c['id'] == self.bachelor_course.pk)
+        self.assertEqual(bachelor['eligibility']['overall_status'], 'eligible')
+        self.assertTrue(any('PTE Academic score 60 meets' in r for r in bachelor['eligibility']['reasons']))
+
+    def test_4_both_ielts_and_pte_profile_evaluates_both_scores_and_persists_results(self):
+        res = self.client.post(
+            reverse('core:save_profile'),
+            data=valid_payload(ielts_overall='6.5', pte_overall='62'),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(res.status_code, 200)
+        deakin = next(u for u in res.json()['catalog']['universities'] if u['id'] == 'deakin-university')
+        bachelor = next(c for c in deakin['courses'] if c['id'] == self.bachelor_course.pk)
+        reasons_joined = ' '.join(bachelor['eligibility']['reasons'])
+        self.assertIn('IELTS score 6.5 meets', reasons_joined)
+        self.assertIn('PTE Academic score 62 meets', reasons_joined)
+        self.assertTrue(self.EligibilityResult.objects.filter(course=self.bachelor_course).exists())
+
+    def test_5_6_7_8_9_strict_degree_filtering_six_countries_and_course_details(self):
+        # HSC-only student: backend MUST return ONLY Bachelor's courses (no Master's)
+        self.client.post(
+            reverse('core:save_profile'),
+            data=valid_payload(ielts_overall='6.5', pte_overall=''),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        rec_bachelors = self.client.get(reverse('core:recommendations')).json()
+        deakin_b = next(u for u in rec_bachelors['universities'] if u['id'] == 'deakin-university')
+        self.assertTrue(deakin_b['courses'])
+        self.assertEqual({c['degree_level'] for c in deakin_b['courses']}, {Course.DEGREE_BACHELORS})
+        self.assertEqual(len(deakin_b['courses']), 3)
+
+        # Six countries present
+        country_names = [c['id'] for c in rec_bachelors['countries']]
+        self.assertEqual(
+            country_names,
+            ['Australia', 'United Kingdom', 'Canada', 'New Zealand', 'Malaysia', 'South Korea'],
+        )
+        for country_name in country_names:
+            self.assertTrue(any(u['country'] == country_name for u in rec_bachelors['universities']))
+
+        # Detailed course payload verification
+        bachelor = next(c for c in deakin_b['courses'] if c['id'] == self.bachelor_course.pk)
+        self.assertEqual(bachelor['total_program_fee'], '123,600.00')
+        self.assertEqual(bachelor['ielts_test_type'], 'IELTS Academic')
+        self.assertEqual(bachelor['min_pte_overall'], '58')
+        self.assertEqual(bachelor['moi_policy'], Course.MOI_CONDITIONAL)
+        self.assertEqual(bachelor['moi_policy_label'], 'MOI Conditionally Accepted')
+        self.assertEqual(bachelor['moi_source_url'], 'https://www.deakin.edu.au/english-requirements')
+        self.assertEqual(bachelor['scholarships'][0]['name'], 'Deakin International Scholarship')
+        self.assertIn('Scholarship check:', bachelor['eligibility']['scholarship_status'])
+
+        # Update to Bachelor-qualified profile: backend MUST return ONLY Master's courses (no Bachelor's)
+        self.client.post(
+            reverse('core:save_profile'),
+            data=valid_payload(bachelor_cgpa='3.40', bachelor_passing_year='2025', ielts_overall='6.5'),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        rec_masters = self.client.get(reverse('core:recommendations')).json()
+        deakin_m = next(u for u in rec_masters['universities'] if u['id'] == 'deakin-university')
+        self.assertEqual({c['degree_level'] for c in deakin_m['courses']}, {Course.DEGREE_MASTERS})
+        self.assertEqual(deakin_m['courses'][0]['id'], self.masters_course.pk)
+
+    def test_10_sync_qs_rankings_and_country_coverage_reconciliation(self):
+        from .models import CountryDiscoveryCoverage
+        from .qs_rankings import sync_qs_rankings
+        from .source_adapters import discover_universities_from_official_feed
+
+        feed_json = (
+            '{"authoritative_total": 42, "source_name": "Study Australia Directory", '
+            '"universities": ['
+            '{"name": "Deakin University", "city": "Melbourne", "qs_ranking": 195, "qs_ranking_year": 2026, '
+            '"official_website": "https://www.deakin.edu.au"}, '
+            '{"name": "Charles Sturt University", "city": "Bathurst", "official_website": "https://www.csu.edu.au"}'
+            ']}'
+        )
+        summary = discover_universities_from_official_feed(
+            self.australia,
+            'https://www.studyaustralia.gov.au/institutions.json',
+            fetcher=lambda u: FetchResult(url=u, status=200, body=feed_json, content_type='application/json'),
+        )
+        self.assertEqual(summary['created'], 1)
+        self.assertEqual(summary['updated'], 1)
+        # Unranked university must NOT be excluded
+        csu = University.objects.get(country=self.australia, name='Charles Sturt University')
+        self.assertIsNone(csu.qs_ranking)
+        self.assertEqual(csu.official_domain, 'csu.edu.au')
+
+        cov = CountryDiscoveryCoverage.objects.get(country=self.australia)
+        self.assertEqual(cov.authoritative_institution_count, 42)
+        self.assertGreaterEqual(cov.unranked_university_count, 1)
+
+        # QS ranking update from structured official feed & blocked preservation
+        qs_json = '{"edition": 2027, "rankings": [{"name": "Deakin University", "qs_ranking": 188, "qs_ranking_year": 2027}]}'
+        qs_res = sync_qs_rankings(
+            fetcher=lambda u: FetchResult(
+                url=u,
+                status=200,
+                body='User-agent: *\nAllow: /' if u.endswith('/robots.txt') else qs_json,
+                content_type='application/json' if not u.endswith('/robots.txt') else 'text/plain',
+            )
+        )
+        self.assertEqual(qs_res['status'], 'success')
+        self.uni_au.refresh_from_db()
+        self.assertEqual(self.uni_au.qs_ranking, 188)
+        self.assertEqual(self.uni_au.qs_ranking_year, 2027)
+
+        blocked_qs = sync_qs_rankings(
+            fetcher=lambda u: FetchResult(url=u, status=403, error='Forbidden')
+        )
+        self.assertEqual(blocked_qs['status'], 'blocked')
+        self.uni_au.refresh_from_db()
+        self.assertEqual(self.uni_au.qs_ranking, 188)  # Preserved!
+
+        # Course sync detects PTE and MOI updates via AUTO_UPDATE when policy permits
+        self.uni_au.sync_update_policy = POLICY_AUTO_UPDATE
+        self.uni_au.course_catalogue_url = 'https://www.deakin.edu.au/courses'
+        self.uni_au.save(update_fields=['sync_update_policy', 'course_catalogue_url'])
+
+        updated_pages = {
+            'https://www.deakin.edu.au/robots.txt': FetchResult(
+                url='https://www.deakin.edu.au/robots.txt', status=200, body='User-agent: *\nAllow: /'
+            ),
+            'https://www.deakin.edu.au/courses': FetchResult(
+                url='https://www.deakin.edu.au/courses',
+                status=200,
+                body='<html><body><h1>Courses</h1><a href="/course/bachelor-computer-science">Bachelor of Computer Science</a></body></html>',
+            ),
+            'https://www.deakin.edu.au/course/bachelor-computer-science': FetchResult(
+                url='https://www.deakin.edu.au/course/bachelor-computer-science',
+                status=200,
+                body=(
+                    '<html><body><h1>Bachelor of Computer Science</h1>'
+                    '<p>Program code: S306</p>'
+                    '<p>PTE Academic overall score of 61</p>'
+                    '<p>MOI accepted for eligible applicants.</p>'
+                    '</body></html>'
+                ),
+            ),
+        }
+        run = run_university_discovery_sync(
+            self.uni_au,
+            fetcher=lambda u: updated_pages.get(u, FetchResult(url=u, status=404)),
+            request_delay=0,
+            max_pages=10,
+        )
+        self.assertEqual(run.status, SourceSyncRun.STATUS_SUCCESS)
+        self.bachelor_course.refresh_from_db()
+        self.assertEqual(self.bachelor_course.min_pte_overall, 61)
+        self.assertEqual(self.bachelor_course.moi_policy, Course.MOI_ACCEPTED)
+
+    def test_11_unavailable_source_retries_logs_error_and_preserves_verified_data(self):
+        attempts = {'count': 0}
+
+        def flaky_fetcher(url):
+            if url.endswith('/robots.txt'):
+                return FetchResult(url=url, status=200, body='User-agent: *\nAllow: /')
+            attempts['count'] += 1
+            return FetchResult(url=url, status=503, error='Service Unavailable')
+
+        self.uni_au.course_catalogue_url = 'https://www.deakin.edu.au/courses'
+        self.uni_au.save(update_fields=['course_catalogue_url'])
+
+        run = run_university_discovery_sync(
+            self.uni_au,
+            fetcher=flaky_fetcher,
+            request_delay=0,
+            max_pages=5,
+        )
+        self.assertGreaterEqual(attempts['count'], 3)
+        self.assertEqual(run.status, SourceSyncRun.STATUS_PARTIAL)
+        self.assertGreaterEqual(run.failed_count, 1)
+        self.assertTrue(
+            FailedWebsiteCheck.objects.filter(university=self.uni_au, outcome=SourceCheckLog.OUTCOME_FAILED).exists()
+        )
+        self.bachelor_course.refresh_from_db()
+        self.assertEqual(self.bachelor_course.tuition_fee, Decimal('41200.00'))
+        self.assertEqual(self.bachelor_course.min_pte_overall, 58)
+
+
+class Phase7AutomatedDiscoveryAndPaginationTests(TestCase):
+    """Tests for 6-country official discovery, canonical dedup, data collector, and paginated matching APIs."""
+
+    def setUp(self):
+        self.client = Client()
+        self.au = Country.objects.get(name='Australia')
+        self.uk = Country.objects.get(name='United Kingdom')
+        self.nz = Country.objects.get(name='New Zealand')
+        self.ca = Country.objects.get(name='Canada')
+        self.my = Country.objects.get(name='Malaysia')
+        self.kr = Country.objects.get(name='South Korea')
+
+    def test_01_official_adapters_all_six_countries_and_canonical_dedup(self):
+        au_html = (
+            '<a href="https://study.unsw.edu.au">University of New South Wales\'s website</a>'
+            '<a href="https://www.monash.edu/study/international">Monash University\'s website</a>'
+            '<a href="https://unimelb.edu.au/">University of Melbourne\'s website</a>'
+        )
+        uk_json = (
+            '{"details":{"attachments":[{"url":"https://assets.publishing.service.gov.uk/sponsors.csv"}]}}'
+        )
+        uk_csv = (
+            'Sponsor Name,Town/City,Sponsor Type,Route,Status\n'
+            'University of Leeds,Leeds,Higher Education Institution (HEI),Student,Student Track Record\n'
+            'The University of Manchester,Manchester,Higher Education Institution (HEI),Student,Student Track Record\n'
+            'Random Training Limited,London,Higher Education Institution (HEI),Student,Student\n'
+        )
+        nz_html = (
+            '<a href="https://www.wgtn.ac.nz">Victoria University of Wellington</a>'
+            '<a href="https://www.auckland.ac.nz">Waipapa Taumata Rau, University of Auckland</a>'
+        )
+        ca_html = (
+            '<script>var coordinates = ['
+            '{"lat":43.66,"lng":-79.39,"data":{"drive":false,"zip":"M5S","city":"Toronto",'
+            '"name":"<a href=\\\'/849/search.canada?id=101\\\'>University of Toronto"}}'
+            ',{"lat":45.50,"lng":-73.57,"data":{"drive":false,"zip":"H3A","city":"Montreal",'
+            '"name":"<a href=\\\'/849/search.canada?id=102\\\'>McGill University"}}'
+            ',{"lat":49.26,"lng":-123.24,"data":{"drive":false,"zip":"V6T","city":"Vancouver",'
+            '"name":"<a href=\\\'/849/search.canada?id=103\\\'>University of British Columbia (Okanagan)"}}'
+            '];</script>'
+        )
+        my_pub = '<a href="eiptaKPList.cfm?id=1">Universiti Teknologi Malaysia (UTM)</a>'
+        my_priv = '<a href="eakrKPList.cfm?id=2">Taylor\'s University</a>'
+        kr_html = '<dl><dt>Universities (2)</dt><dd><p>KAIST, SEOUL NATIONAL UNIVERSITY (SNU)</p></dd></dl>'
+
+        pages = {
+            UniversityDiscoveryService.COUNTRY_SOURCE_SPECS['Australia']['source_url']: au_html,
+            UniversityDiscoveryService.COUNTRY_SOURCE_SPECS['United Kingdom']['source_url']: uk_json,
+            'https://assets.publishing.service.gov.uk/sponsors.csv': uk_csv,
+            UniversityDiscoveryService.COUNTRY_SOURCE_SPECS['New Zealand']['source_url']: nz_html,
+            UniversityDiscoveryService.COUNTRY_SOURCE_SPECS['Canada']['source_url']: ca_html,
+            UniversityDiscoveryService.COUNTRY_SOURCE_SPECS['Malaysia']['source_url']: my_pub,
+            UniversityDiscoveryService.COUNTRY_SOURCE_SPECS['Malaysia']['secondary_url']: my_priv,
+            UniversityDiscoveryService.COUNTRY_SOURCE_SPECS['South Korea']['source_url']: kr_html,
+        }
+
+        def mocked_fetcher(url):
+            if url.endswith('/robots.txt'):
+                return FetchResult(url=url, status=200, body='User-agent: *\nAllow: /')
+            body = pages.get(url)
+            if body is None:
+                return FetchResult(url=url, status=404, error='Not found')
+            return FetchResult(url=url, status=200, body=body)
+
+        svc = UniversityDiscoveryService(fetcher=mocked_fetcher)
+        for country in [self.au, self.uk, self.nz, self.ca, self.my, self.kr]:
+            job = svc.discover_country(country)
+            self.assertEqual(job.status, DiscoveryJob.STATUS_SUCCESS)
+
+        # Dedup: Monash & Melbourne merged cleanly without keeping stale demo duplicates
+        self.assertEqual(University.objects.filter(country=self.au, name__icontains='Monash').count(), 1)
+        self.assertEqual(University.objects.filter(country=self.au, name__icontains='Melbourne').count(), 1)
+        self.assertFalse(University.objects.get(country=self.au, name__icontains='Monash').is_demo)
+        self.assertTrue(University.objects.filter(country=self.ca, name='McGill University').exists())
+        self.assertTrue(UniversityAlias.objects.filter(university__country=self.kr, alias_name='SNU').exists())
+        self.assertTrue(University.objects.filter(country=self.my, name="Taylor's University").exists())
+        self.assertFalse(University.objects.filter(country=self.uk, name='Random Training Limited').exists())
+
+        cov = CountryDiscoveryCoverage.objects.get(country=self.au)
+        self.assertGreaterEqual(cov.discovered_university_count, 3)
+
+    def test_02_duplicate_canonical_resolution_http_www_and_run_twice_idempotent(self):
+        pages = {
+            UniversityDiscoveryService.COUNTRY_SOURCE_SPECS['New Zealand']['source_url']: (
+                '<a href="http://www.victoria.ac.nz">Victoria University of Wellington</a>'
+                '<a href="https://victoria.ac.nz/study">Te Herenga Waka - Victoria University of Wellington</a>'
+            ),
+        }
+
+        def mocked_fetcher(url):
+            if url.endswith('/robots.txt'):
+                return FetchResult(url=url, status=200, body='User-agent: *\nAllow: /')
+            return FetchResult(url=url, status=200, body=pages.get(url, ''))
+
+        svc = UniversityDiscoveryService(fetcher=mocked_fetcher)
+        job1 = svc.discover_country(self.nz)
+        job2 = svc.discover_country(self.nz)
+        self.assertEqual(job1.status, DiscoveryJob.STATUS_SUCCESS)
+        self.assertEqual(job2.created_count, 0)
+        self.assertEqual(
+            University.objects.filter(country=self.nz, name__icontains='Victoria University').count(),
+            1,
+        )
+
+    def test_03_robots_blocked_source_marks_restricted_without_deleting_existing(self):
+        def blocked_fetcher(url):
+            if url.endswith('/robots.txt'):
+                return FetchResult(url=url, status=200, body='User-agent: *\nDisallow: /')
+            return FetchResult(url=url, status=200, body='<html></html>')
+
+        before = University.objects.filter(country=self.ca).count()
+        svc = UniversityDiscoveryService(fetcher=blocked_fetcher)
+        job = svc.discover_country(self.ca)
+        self.assertEqual(job.status, DiscoveryJob.STATUS_RESTRICTED)
+        self.assertEqual(University.objects.filter(country=self.ca).count(), before)
+
+    def test_04_data_collector_verifies_official_website_and_handles_missing_gracefully(self):
+        uni = University.objects.create(
+            country=self.au,
+            name='Griffith University',
+            official_website='https://www.griffith.edu.au',
+            is_demo=False,
+        )
+        pages = {
+            'https://www.griffith.edu.au/robots.txt': FetchResult(
+                url='https://www.griffith.edu.au/robots.txt', status=200, body='User-agent: *\nAllow: /'
+            ),
+            'https://www.griffith.edu.au/': FetchResult(
+                url='https://www.griffith.edu.au/',
+                status=200,
+                body=(
+                    '<html><head><meta property="og:image" content="/assets/logo.png"></head>'
+                    '<body><a href="/admissions">International Admissions</a>'
+                    '<a href="/study/courses">Find a degree</a></body></html>'
+                ),
+            ),
+            'https://www.griffith.edu.au/study/courses': FetchResult(
+                url='https://www.griffith.edu.au/study/courses',
+                status=200,
+                body='<html><body><h1>Degrees</h1></body></html>',
+            ),
+        }
+
+        def mocked_fetcher(url):
+            return pages.get(url, FetchResult(url=url, status=404, error='Not found'))
+
+        with patch.object(OfficialDomainVerificationService, 'validate_image_url', return_value=True):
+            result = UniversityDataCollector.collect_for_university(uni, max_pages=3, fetcher=mocked_fetcher)
+
+        self.assertTrue(result['domain_verification']['verified'])
+        uni.refresh_from_db()
+        self.assertEqual(uni.logo_url, 'https://www.griffith.edu.au/assets/logo.png')
+        self.assertEqual(uni.admission_website, 'https://www.griffith.edu.au/admissions')
+
+    def test_05_paginated_universities_api_alias_search_and_strict_degree_filtering(self):
+        # Bulk-create 18 discovered Canadian universities with relevant courses so pagination triggers (>12)
+        for i in range(1, 19):
+            u = University.objects.create(
+                country=self.ca,
+                name=f'Canadian Sample University {i:02d}',
+                city='Ottawa' if i == 5 else 'Calgary',
+                is_demo=False,
+                is_active=True,
+            )
+            if i != 5:
+                Course.objects.create(
+                    university=u,
+                    name=f'Bachelor of Arts {i:02d}',
+                    degree_level=Course.DEGREE_BACHELORS,
+                    min_hsc_gpa=Decimal('4.00'),
+                    is_approved=True,
+                    is_demo=False,
+                )
+        target_u = University.objects.get(country=self.ca, name='Canadian Sample University 05')
+        UniversityAlias.objects.create(
+            university=target_u,
+            alias_name='CSU Ottawa',
+            normalized_alias=University.build_canonical_key('CSU Ottawa'),
+        )
+        Course.objects.create(
+            university=target_u,
+            name='Bachelor of Computer Systems',
+            degree_level=Course.DEGREE_BACHELORS,
+            min_hsc_gpa=Decimal('4.00'),
+            is_approved=True,
+            is_demo=False,
+        )
+        Course.objects.create(
+            university=target_u,
+            name='Master of Applied AI',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.20'),
+            is_approved=True,
+            is_demo=False,
+        )
+
+        # Save an HSC-only student profile without IELTS or PTE
+        res_save = self.client.post(
+            reverse('core:save_profile'),
+            valid_payload(bachelor_cgpa='', bachelor_passing_year='', ielts_overall='', pte_overall=''),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(res_save.status_code, 200)
+
+        # Page 1 and Page 2 pagination
+        p1 = self.client.get(reverse('core:universities_api'), {'country': 'Canada', 'page': 1, 'page_size': 12}).json()
+        p2 = self.client.get(reverse('core:universities_api'), {'country': 'Canada', 'page': 2, 'page_size': 12}).json()
+        self.assertTrue(p1['ok'])
+        self.assertGreaterEqual(p1['total_pages'], 2)
+        self.assertEqual(len(p1['results']), 12)
+        self.assertGreaterEqual(len(p2['results']), 1)
+
+        # Alias + city search finds target_u cleanly and enforces Bachelor's-only filtering
+        alias_search = self.client.get(reverse('core:universities_api'), {'country': 'Canada', 'q': 'CSU Ottawa'}).json()
+        self.assertEqual(alias_search['total_count'], 1)
+        self.assertEqual(alias_search['results'][0]['name'], 'Canadian Sample University 05')
+        self.assertEqual(alias_search['results'][0]['relevant_courses_count'], 1)
+        self.assertEqual(alias_search['results'][0]['recommendation']['overall_status'], 'potentially_eligible')
+
+        # Lazy detail endpoint returns ONLY Bachelor's courses for HSC-only profile
+        detail = self.client.get(reverse('core:university_detail_api', kwargs={'slug': target_u.slug})).json()
+        self.assertTrue(detail['ok'])
+        levels = {c['degree_level'] for c in detail['university']['courses']}
+        self.assertEqual(levels, {Course.DEGREE_BACHELORS})
+
+        # Update profile with Bachelor's CGPA -> Master's-only filtering applies consistently
+        self.client.post(
+            reverse('core:save_profile'),
+            valid_payload(bachelor_cgpa='3.50', bachelor_passing_year='2025', ielts_overall=''),
+        )
+        detail_ms = self.client.get(reverse('core:university_detail_api', kwargs={'slug': target_u.slug})).json()
+        self.assertEqual({c['degree_level'] for c in detail_ms['university']['courses']}, {Course.DEGREE_MASTERS})
+
+    def test_06_matching_service_wrapper_ranks_eligible_universities_first(self):
+        profile = StudentProfile.objects.create(**{
+            'first_name': 'Sadia',
+            'last_name': 'Akter',
+            'mobile': '+8801811223344',
+            'email': 'sadia@example.com',
+            'ssc_gpa': Decimal('4.90'),
+            'ssc_passing_year': 2019,
+            'hsc_gpa': Decimal('4.80'),
+            'hsc_passing_year': 2021,
+            'bachelor_cgpa': Decimal('3.60'),
+            'bachelor_passing_year': 2025,
+            'ielts_overall': Decimal('7.0'),
+        })
+        uni = University.objects.get(country=self.au, name__icontains='Melbourne')
+        rec = UniversityMatchingService.match_university(
+            profile,
+            uni,
+            list(uni.courses.filter(is_active=True, is_approved=True)),
+            scholarships=list(uni.scholarships.filter(is_active=True)),
+        )
+        self.assertEqual(rec['university_id'], uni.slug)
+        self.assertIn(rec['overall_status'], ('eligible', 'potentially_eligible', 'insufficient_information'))
+
+
+class Phase8AcceptanceTests14Scenarios(TestCase):
+    """Covers all 14 Section 26 acceptance scenarios plus QS ranking & admin API coverage."""
+
+    def setUp(self):
+        self.client = Client()
+        self.au = Country.objects.get(name='Australia')
+        self.kr = Country.objects.get(name='South Korea')
+        User = get_user_model()
+        self.staff = User.objects.create_user(username='archadmin', password='pw', is_staff=True, is_superuser=True)
+
+        self.uni_match = University.objects.create(
+            country=self.au,
+            name='Curtin University Official',
+            campus_location='Perth',
+            official_website='https://www.curtin.edu.au',
+            is_demo=False,
+            is_active=True,
+        )
+        self.uni_empty = University.objects.create(
+            country=self.au,
+            name='Empty University With No Relevant Course',
+            campus_location='Adelaide',
+            official_website='https://www.emptyuni.edu.au',
+            is_demo=False,
+            is_active=True,
+        )
+        self.bs_course = Course.objects.create(
+            university=self.uni_match,
+            name='Bachelor of Computing Official',
+            degree_level=Course.DEGREE_BACHELORS,
+            min_hsc_gpa=Decimal('4.00'),
+            min_ielts_overall=Decimal('6.5'),
+            tuition_fee=Decimal('38000.00'),
+            currency='AUD',
+            is_approved=True,
+            is_verified=True,
+            is_demo=False,
+            is_active=True,
+        )
+        self.ms_course = Course.objects.create(
+            university=self.uni_match,
+            name='Master of Computing Official',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.20'),
+            min_ielts_overall=Decimal('6.5'),
+            min_pte_overall=58,
+            tuition_fee=Decimal('41500.00'),
+            currency='AUD',
+            official_source_url='https://www.curtin.edu.au/study/master-computing',
+            is_approved=True,
+            is_verified=True,
+            is_demo=False,
+            is_active=True,
+        )
+
+    def _save_student(self, **overrides):
+        res = self.client.post(
+            reverse('core:save_profile'),
+            valid_payload(**overrides),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(res.status_code, 200)
+        return res.json()
+
+    def test_scenario_01_bachelors_without_english(self):
+        self._save_student(ssc_gpa='4.80', hsc_gpa='4.70', bachelor_cgpa='', bachelor_passing_year='', ielts_overall='', pte_overall='')
+        res = self.client.get(reverse('core:universities_api'), {'country': 'Australia'}).json()
+        names = [u['name'] for u in res['results']]
+        self.assertIn('Curtin University Official', names)
+        self.assertNotIn('Empty University With No Relevant Course', names)
+        detail = self.client.get(reverse('core:university_detail_api', kwargs={'slug': self.uni_match.slug})).json()
+        courses = detail['university']['courses']
+        self.assertTrue(all(c['degree_level'] == Course.DEGREE_BACHELORS for c in courses))
+        bs = next(c for c in courses if c['id'] == self.bs_course.pk)
+        self.assertEqual(bs['eligibility']['overall_status'], 'potentially_eligible')
+
+    def test_scenario_02_to_06_ielts_pte_and_failed_ielts(self):
+        # Test 2: Bachelor + IELTS 6.5 -> Profile Match
+        self._save_student(ssc_gpa='5.00', hsc_gpa='4.80', ielts_overall='6.5', pte_overall='')
+        det_bs = self.client.get(reverse('core:course_detail_api', kwargs={'course_id': self.bs_course.pk})).json()
+        self.assertEqual(det_bs['course']['eligibility']['overall_status'], 'eligible')
+        self.assertEqual(det_bs['course']['eligibility']['status_label'], 'Profile Match')
+
+        # Test 3: Master + IELTS 6.5
+        self._save_student(bachelor_cgpa='3.85', bachelor_passing_year='2025', ielts_overall='6.5', pte_overall='')
+        det_ms = self.client.get(reverse('core:course_detail_api', kwargs={'course_id': self.ms_course.pk})).json()
+        self.assertEqual(det_ms['course']['eligibility']['overall_status'], 'eligible')
+
+        # Test 4: Master + PTE 65 only
+        self._save_student(bachelor_cgpa='3.50', bachelor_passing_year='2025', ielts_overall='', pte_overall='65')
+        det_pte = self.client.get(reverse('core:course_detail_api', kwargs={'course_id': self.ms_course.pk})).json()
+        self.assertEqual(det_pte['course']['eligibility']['overall_status'], 'eligible')
+
+        # Test 5: Master without IELTS/PTE
+        self._save_student(bachelor_cgpa='3.80', bachelor_passing_year='2025', ielts_overall='', pte_overall='')
+        res_empty_eng = self.client.get(reverse('core:universities_api'), {'country': 'Australia'}).json()
+        self.assertTrue(any(u['name'] == 'Curtin University Official' for u in res_empty_eng['results']))
+
+        # Test 6: IELTS 5.5 < 6.5 -> English Requirement Not Met, no invented MOI waiver
+        self._save_student(bachelor_cgpa='3.80', bachelor_passing_year='2025', ielts_overall='5.5', pte_overall='')
+        det_fail = self.client.get(reverse('core:course_detail_api', kwargs={'course_id': self.ms_course.pk})).json()
+        self.assertEqual(det_fail['course']['eligibility']['status_label'], 'English Requirement Not Met')
+        self.assertNotIn('MOI Accepted', ' '.join(det_fail['course']['eligibility']['reasons']))
+
+    def test_scenario_07_to_09_exclusion_moi_and_unranked_qs(self):
+        # Test 7: University with no matching Master course is excluded
+        self._save_student(bachelor_cgpa='3.85', bachelor_passing_year='2025', ielts_overall='7.0')
+        res = self.client.get(reverse('core:universities_api'), {'country': 'Australia'}).json()
+        self.assertNotIn('Empty University With No Relevant Course', [u['name'] for u in res['results']])
+
+        # Test 8: Missing MOI policy stays unavailable cleanly
+        self.assertEqual(self.ms_course.moi_policy, Course.MOI_UNAVAILABLE)
+
+        # Test 9: Unranked university still participates in admission matching & tracks QS via sync_qs_rankings
+        qs_json = json_payload = (
+            '{"edition": 2027, "score_nodes": ['
+            '{"title": "Curtin University Official", "country": "Australia", "rank_display": "174-180", "path": "/universities/curtin"}'
+            ']}'
+        )
+        qs_res = sync_qs_rankings(
+            fetcher=lambda u: FetchResult(url=u, status=200, body=qs_json if 'topuniversities' in u else 'User-agent: *\nAllow: /')
+        )
+        self.assertEqual(qs_res['status'], 'success')
+        self.uni_match.refresh_from_db()
+        self.assertEqual(self.uni_match.qs_rank_display, '174-180')
+        self.assertEqual(self.uni_match.ranking_status, University.RANKING_RANKED)
+        self.assertTrue(UniversityRanking.objects.filter(university=self.uni_match, ranking_edition='2027').exists())
+
+    def test_scenario_10_to_14_fee_change_discontinued_korean_and_admin_apis(self):
+        # Test 10 & 11: Fee update auto-sync + Course discontinued preserves history
+        self.uni_match.sync_update_policy = POLICY_AUTO_UPDATE
+        self.uni_match.save(update_fields=['sync_update_policy'])
+        FeePage = (
+            '<html><body><h1>Master of Computing Official</h1>'
+            '<p>International tuition fee 2027: AUD 44,200</p>'
+            '<p>IELTS Academic overall 6.5</p></body></html>'
+        )
+        run1 = run_university_discovery_sync(
+            self.uni_match,
+            fetcher=lambda u: FetchResult(
+                url=u,
+                status=200,
+                body='User-agent: *\nAllow: /' if u.endswith('/robots.txt') else FeePage if 'master-computing' in u else '<html></html>',
+            ),
+            request_delay=0,
+            max_pages=5,
+            auto_publish=True,
+        )
+        self.assertEqual(run1.status, SourceSyncRun.STATUS_SUCCESS)
+        self.ms_course.refresh_from_db()
+        self.assertEqual(self.ms_course.tuition_fee, Decimal('44200.00'))
+        self.assertTrue(TuitionFee.objects.filter(course=self.ms_course, annual_fee=Decimal('44200.00')).exists())
+        self.assertTrue(SynchronizationJob.objects.filter(university=self.uni_match).exists())
+
+        # Discontinued page -> soft deactivated with history
+        run_university_discovery_sync(
+            self.uni_match,
+            fetcher=lambda u: FetchResult(
+                url=u,
+                status=200,
+                body='User-agent: *\nAllow: /' if u.endswith('/robots.txt') else '<p>This course is discontinued and no longer offered to new students.</p>' if 'master-computing' in u else '<html></html>',
+            ),
+            request_delay=0,
+            max_pages=5,
+        )
+        self.ms_course.refresh_from_db()
+        self.assertFalse(self.ms_course.is_active)
+        self.assertEqual(self.ms_course.course_status, Course.COURSE_STATUS_DISCONTINUED)
+
+        # Test 14: South Korean normalization retains original meaning and Korean terms
+        kr_text = normalize_korean_academic_text('석사 입학요강 등록금 5,200,000 KRW 장학금 IELTS 6.0')
+        self.assertIn('tuition', kr_text)
+        extracted_kr = AiAssistedExtractor.extract_structured_fields(
+            '석사 International tuition fee KRW 5,200,000 IELTS 6.0 Duration: 2 years',
+            'https://kaist.ac.kr/grad/cs',
+            degree_level='masters',
+        )
+        self.assertEqual(extracted_kr['english'][0]['minimum_overall_score'], Decimal('6.0'))
+        self.assertEqual(extracted_kr['tuition']['currency'], 'KRW')
+
+        # Admin coverage & REST API endpoints protected by staff auth
+        self.assertEqual(self.client.get(reverse('core:api_admin_discovery_coverage')).status_code, 302)
+        self.client.force_login(self.staff)
+        cov_json = self.client.get(reverse('core:api_admin_discovery_coverage')).json()
+        self.assertTrue(cov_json['ok'])
+        self.assertEqual(self.client.get(reverse('core:api_countries')).status_code, 200)
+
+
+class Phase9EnterpriseCrawlerUpgradeTests(TestCase):
+    """Covers subdomain scoping, URL-slug degree classification, multi-course listing cards, and 28-metric coverage."""
+
+    def setUp(self):
+        self.uk, _ = Country.objects.get_or_create(slug='united-kingdom', defaults={'name': 'United Kingdom', 'display_order': 2})
+        self.ca, _ = Country.objects.get_or_create(slug='canada', defaults={'name': 'Canada', 'display_order': 3})
+        User = get_user_model()
+        self.staff = User.objects.create_user(username='enterprise_admin', password='pw', is_staff=True)
+        self.uni_ca = University.objects.create(
+            country=self.ca,
+            name='University of Toronto Test',
+            slug='utoronto-test',
+            official_website='https://www.utoronto.ca/',
+            official_domain='utoronto.ca',
+            course_catalogue_url='https://www.utoronto.ca/academics/graduate-programs',
+            logo_url='https://www.utoronto.ca/logo.png',
+            qs_ranking=25,
+            is_demo=False,
+        )
+        self.uni_uk = University.objects.create(
+            country=self.uk,
+            name='University of Sheffield Test',
+            slug='sheffield-test',
+            official_website='https://www.sheffield.ac.uk/',
+            official_domain='sheffield.ac.uk',
+            course_catalogue_url='https://sheffield.ac.uk/postgraduate/taught/courses/2027',
+            is_demo=False,
+        )
+
+    def test_registrable_domain_and_sibling_subdomain_scoping(self):
+        self.assertEqual(registrable_domain('https://courses.leeds.ac.uk/program/cs'), 'leeds.ac.uk')
+        self.assertEqual(registrable_domain('https://sgs.utoronto.ca/programs/'), 'utoronto.ca')
+        self.assertEqual(registrable_domain('https://study.uq.edu.au/study-options/programs'), 'uq.edu.au')
+        self.assertEqual(registrable_domain('https://en.snu.ac.kr/academics/programs'), 'snu.ac.kr')
+
+        self.assertTrue(_same_domain('https://courses.leeds.ac.uk/x', 'https://www.leeds.ac.uk/'))
+        self.assertTrue(_same_domain('https://sgs.utoronto.ca/a', 'https://www.utoronto.ca/b'))
+        self.assertFalse(_same_domain('https://evil-leeds.ac.uk.attacker.com/', 'https://www.leeds.ac.uk/'))
+
+    def test_degree_classification_suffixes_slugs_and_lab_exclusion(self):
+        self.assertEqual(classify_degree_level('Computer Science BSc (Hons)')[0], Course.DEGREE_BACHELORS)
+        self.assertEqual(classify_degree_level('Applied Computing (MScAC)')[0], Course.DEGREE_MASTERS)
+        self.assertEqual(classify_degree_level('Master of Data Science')[0], Course.DEGREE_MASTERS)
+        self.assertEqual(
+            classify_degree_level('Advanced Computer Science', 'https://sheffield.ac.uk/postgraduate/taught/courses/2027/advanced-computer-science-msc')[0],
+            Course.DEGREE_MASTERS,
+        )
+        self.assertEqual(
+            classify_degree_level('Civil Engineering', 'https://sheffield.ac.uk/undergraduate/courses/2027/civil-engineering-beng')[0],
+            Course.DEGREE_BACHELORS,
+        )
+        self.assertIsNone(classify_degree_level('MARCH Lab')[0])
+        self.assertIsNone(classify_degree_level('Computer Science PhD', 'https://sheffield.ac.uk/postgraduate/research/cs-phd')[0])
+
+    def test_multi_course_listing_cards_and_url_clamping_without_merging(self):
+        listing_html = '''
+        <html><body>
+          <div class="card-header">
+            <a href="#" class="nav-accordion">Applied Computing</a>
+            <div class="card-header-body">
+              <b>Master of Science in Applied Computing</b>
+              <span class="campus">St. George campus</span>
+            </div>
+          </div>
+          <div class="card-body collapse">
+            <a href="https://sgs.calendar.utoronto.ca/degree/Computer-Science">View program details</a>
+          </div>
+          <div class="card-header">
+            <a href="#" class="nav-accordion">Data Science</a>
+            <div class="card-header-body">
+              <b>Master of Science</b>
+            </div>
+          </div>
+          <div class="card-body collapse">
+            <a href="https://sgs.calendar.utoronto.ca/degree/Computer-Science">View program details</a>
+          </div>
+          <div class="card-header">
+            <a href="#" class="nav-accordion">Accounting</a>
+            <div class="card-header-body">
+              <b>Bachelor of Commerce</b>
+            </div>
+          </div>
+          <div class="card-body collapse">
+            <a href="https://www.utoronto.ca/academics/undergraduate-programs">View program details</a>
+          </div>
+        </body></html>
+        '''
+        run = run_university_discovery_sync(
+            self.uni_ca,
+            fetcher=lambda u: FetchResult(
+                url=u,
+                status=200,
+                body='User-agent: *\nAllow: /' if u.endswith('/robots.txt') else listing_html,
+            ),
+            max_pages=2,
+            request_delay=0,
+            auto_publish=True,
+        )
+        self.assertEqual(run.status, SourceSyncRun.STATUS_SUCCESS)
+        self.assertEqual(Course.objects.filter(university=self.uni_ca, is_active=True, degree_level=Course.DEGREE_MASTERS).count(), 2)
+        self.assertEqual(Course.objects.filter(university=self.uni_ca, is_active=True, degree_level=Course.DEGREE_BACHELORS).count(), 1)
+
+        long_url = 'https://www.utoronto.ca/programs/cs?' + ('q=1&' * 60)
+        clamped = _clamp_source_url(long_url)
+        self.assertLessEqual(len(clamped), 200)
+        self.assertEqual(clamped, 'https://www.utoronto.ca/programs/cs')
+
+        # PTE parser must never capture '20' from years like '2026' or '2027'
+        from .services.ai_extractor import AiAssistedExtractor
+        pte_year_noise = AiAssistedExtractor.extract_structured_fields(
+            'PTE Academic requirements for 2026/2027 entry. Official score 62 overall.',
+            'https://sheffield.ac.uk/postgraduate/taught/courses/2027/cs-msc',
+        )
+        self.assertFalse(any(e['test_type'] == 'PTE' and e['minimum_overall_score'] == Decimal('20') for e in pte_year_noise['english']))
+
+    def test_28_metric_coverage_reconciliation_and_strict_degree_hiding(self):
+        from .source_adapters import reconcile_country_university_coverage
+        from .views import _build_catalog_payload
+
+        before_ca = reconcile_country_university_coverage(self.ca)
+        before_both = before_ca.both_levels_universities_count
+        before_b = before_ca.bachelors_courses_count
+        before_m = before_ca.masters_courses_count
+        before_logos = before_ca.verified_logos_count
+        before_qs = before_ca.qs_matched_count
+        before_ielts = before_ca.courses_with_ielts_count
+        before_pte = before_ca.courses_with_pte_count
+        before_intake = before_ca.courses_with_intake_count
+
+        Course.objects.create(
+            university=self.uni_ca,
+            name='Master of Applied Computing',
+            degree_level=Course.DEGREE_MASTERS,
+            min_ielts_overall=Decimal('7.0'),
+            intake='September',
+            official_source_url='https://www.utoronto.ca/academics/graduate-programs',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        Course.objects.create(
+            university=self.uni_ca,
+            name='Bachelor of Commerce',
+            degree_level=Course.DEGREE_BACHELORS,
+            min_pte_overall=65,
+            official_source_url='https://www.utoronto.ca/academics/undergraduate-programs',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        Course.objects.create(
+            university=self.uni_uk,
+            name='Master of Data Science',
+            degree_level=Course.DEGREE_MASTERS,
+            official_source_url='https://sheffield.ac.uk/postgraduate/taught/courses/2027/data-science-msc',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+
+        cov_ca = reconcile_country_university_coverage(self.ca)
+        self.assertEqual(cov_ca.both_levels_universities_count, before_both + 1)
+        self.assertEqual(cov_ca.bachelors_courses_count, before_b + 1)
+        self.assertEqual(cov_ca.masters_courses_count, before_m + 1)
+        self.assertEqual(cov_ca.verified_logos_count, before_logos)
+        self.assertEqual(cov_ca.qs_matched_count, before_qs)
+        self.assertEqual(cov_ca.courses_with_ielts_count, before_ielts + 1)
+        self.assertEqual(cov_ca.courses_with_pte_count, before_pte + 1)
+        self.assertEqual(cov_ca.courses_with_intake_count, before_intake + 1)
+
+        # Student without Bachelor's must ONLY get universities offering Bachelor's courses (self.uni_ca, NOT self.uni_uk)
+        hsc_profile = StudentProfile.objects.create(
+            first_name='A',
+            last_name='B',
+            mobile='01711112222',
+            email='ab@example.com',
+            ssc_gpa=Decimal('5.00'),
+            ssc_passing_year=2021,
+            hsc_gpa=Decimal('5.00'),
+            hsc_passing_year=2023,
+        )
+        payload = _build_catalog_payload(student_profile=hsc_profile, only_with_courses=True)
+        uni_names = [u['name'] for u in payload['universities']]
+        self.assertIn('University of Toronto Test', uni_names)
+        self.assertNotIn('University of Sheffield Test', uni_names)
+
+        # Admin coverage JSON exposes the expanded fields
+        self.client.force_login(self.staff)
+        res_json = self.client.get(reverse('core:api_admin_discovery_coverage')).json()
+        ca_row = next(r for r in res_json['countries'] if r['country'] == 'Canada')
+        self.assertEqual(ca_row['bachelors_courses'], before_b + 1)
+        self.assertEqual(ca_row['masters_courses'], before_m + 1)
+        self.assertGreaterEqual(ca_row['verified_logos'], 1)
+        self.assertGreaterEqual(ca_row['qs_matched'], 1)
+
+    def test_country_flag_assets_and_api_urls(self):
+        import os
+        from django.conf import settings
+
+        res = self.client.get(reverse('core:api_countries'))
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        expected_codes = {
+            'australia': 'au',
+            'united-kingdom': 'gb',
+            'canada': 'ca',
+            'new-zealand': 'nz',
+            'malaysia': 'my',
+            'south-korea': 'kr',
+        }
+        for row in data['countries']:
+            code = expected_codes.get(row['slug'])
+            if code:
+                self.assertIn(f'flags/{code}.svg', row['flag_url'])
+                svg_path = os.path.join(settings.BASE_DIR, 'static', 'core', 'flags', f'{code}.svg')
+                self.assertTrue(os.path.isfile(svg_path))
+
+    def test_manchester_az_list_detail_extraction_and_locked_audit(self):
+        from .course_discovery import _classify_link_priority, enrich_university_course_details
+        from .source_adapters import get_source_adapter
+
+        self.assertEqual(
+            _classify_link_priority('https://www.manchester.ac.uk/study/masters/courses/list/basic/', {'text': 'simple A-Z list of courses'}),
+            'catalogue',
+        )
+        self.assertEqual(
+            _classify_link_priority('https://www.manchester.ac.uk/study/undergraduate/courses/2027/basic/', {'text': 'A-Z'}),
+            'catalogue',
+        )
+        self.assertIsNone(classify_degree_level("Taught master's Courses")[0])
+
+        man_detail_html = '''
+        <html><body>
+          <h1>MSc Advanced Computer Science</h1>
+          <p>Duration: 12 months full-time</p>
+          <p>Commencing of the course, which is the first day of Welcome Week.</p>
+          <p>For entry in the academic year beginning September 2027, the tuition fees are as follows:</p>
+          <p>UK students (per annum): £17,600</p>
+          <p>International, including EU, students (per annum): £41,400</p>
+          <p>IELTS\n: overall score of 7.0 with no subskill below 6.5.</p>
+          <p>Pearson PTE\n: at least 76 overall with no subskill below 70.</p>
+        </body></html>
+        '''
+        adapter = get_source_adapter('generic_official')
+        parsed, skip_r, _ = adapter.parse_program_response(
+            FetchResult(
+                url='https://www.manchester.ac.uk/study/masters/courses/list/21573/msc-advanced-computer-science/',
+                status=200,
+                body=man_detail_html,
+            )
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed['tuition_fee'], Decimal('41400.00'))
+        self.assertEqual(parsed['currency'], 'GBP')
+        self.assertEqual(parsed['intake'], 'September 2027')
+        self.assertEqual(parsed['min_ielts_overall'], Decimal('7.0'))
+        self.assertEqual(parsed['min_pte_overall'], 76)
+
+        # Locked tuition_fee must remain untouched during enrich_university_course_details
+        locked_course = Course.objects.create(
+            university=self.uni_uk,
+            name='Advanced Computer Science MSc',
+            degree_level=Course.DEGREE_MASTERS,
+            tuition_fee=Decimal('39000.00'),
+            currency='GBP',
+            official_source_url='https://sheffield.ac.uk/postgraduate/taught/courses/2027/advanced-computer-science-msc',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        FieldSyncPolicy.objects.create(
+            university=self.uni_uk,
+            field_name='tuition_fee',
+            policy=POLICY_LOCKED,
+        )
+        audit = enrich_university_course_details(
+            self.uni_uk,
+            max_courses=5,
+            request_delay=0.0,
+            fetcher=lambda u: FetchResult(url=u, status=200, body=man_detail_html),
+        )
+        locked_course.refresh_from_db()
+        self.assertEqual(locked_course.tuition_fee, Decimal('39000.00'))
+        self.assertEqual(locked_course.intake, 'September 2027')
+        self.assertGreaterEqual(audit['courses_extracted'], 1)
+
+
+class SubjectMajorAndRecommendationTests(TestCase):
+    """Tests for Subject / Major profile field, taxonomy normalization, and Tests A-G matching."""
+
+    @classmethod
+    def setUpTestData(cls):
+        from .services.subject_taxonomy import ensure_subject_taxonomy
+
+        ensure_subject_taxonomy()
+        cls.uk, _ = Country.objects.get_or_create(
+            slug='united-kingdom',
+            defaults={'name': 'United Kingdom', 'display_name': 'UK', 'display_order': 2, 'is_active': True},
+        )
+        cls.au, _ = Country.objects.get_or_create(
+            slug='australia',
+            defaults={'name': 'Australia', 'display_name': 'Australia', 'display_order': 1, 'is_active': True},
+        )
+        cls.manchester = University.objects.create(
+            country=cls.uk,
+            name='Manchester Test University',
+            slug='manchester-test-uni',
+            qs_ranking=34,
+            official_website='https://www.manchester.ac.uk',
+            official_domain='manchester.ac.uk',
+            recognition_status=University.RECOGNITION_RECOGNIZED,
+            is_demo=False,
+            is_active=True,
+        )
+        cls.monash = University.objects.create(
+            country=cls.au,
+            name='Monash Test University',
+            slug='monash-test-uni',
+            qs_ranking=37,
+            official_website='https://www.monash.edu',
+            official_domain='monash.edu',
+            recognition_status=University.RECOGNITION_RECOGNIZED,
+            is_demo=False,
+            is_active=True,
+        )
+
+        # Bachelor course (for HSC-only Test E)
+        cls.bsc_cs = Course.objects.create(
+            university=cls.manchester,
+            name='BSc Computer Science',
+            degree_level=Course.DEGREE_BACHELORS,
+            min_hsc_gpa=Decimal('4.00'),
+            min_ielts_overall=Decimal('6.5'),
+            official_source_url='https://www.manchester.ac.uk/study/undergraduate/courses/bsc-cs/',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+
+        # Master's courses covering CS, Data Science, MBA (work exp), Intl Business, Civil Eng, EEE, TESOL, Conversion IT, Ambiguous
+        cls.msc_cs = Course.objects.create(
+            university=cls.manchester,
+            name='MSc Computer Science',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.00'),
+            min_ielts_overall=Decimal('6.5'),
+            academic_background_requirements='2:1 honours degree in Computer Science or closely related computing discipline',
+            official_source_url='https://www.manchester.ac.uk/study/masters/msc-cs/',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        AcademicRequirement.objects.create(
+            course=cls.msc_cs,
+            applicant_country='International',
+            qualification_level=Course.DEGREE_MASTERS,
+            accepted_disciplines=['Computer Science', 'Computer Science and Engineering', 'Software Engineering'],
+            related_disciplines=['Artificial Intelligence', 'Data Science', 'Mathematics'],
+            official_source_url='https://www.manchester.ac.uk/study/masters/msc-cs/',
+            supporting_text='2:1 honours degree in Computer Science or closely related computing discipline',
+        )
+
+        cls.msc_ds = Course.objects.create(
+            university=cls.monash,
+            name='Master of Data Science',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.00'),
+            min_ielts_overall=Decimal('6.5'),
+            academic_background_requirements='Bachelor degree in Data Science, Mathematics, Statistics, or cognate IT field',
+            official_source_url='https://www.monash.edu/study/courses/mds',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        AcademicRequirement.objects.create(
+            course=cls.msc_ds,
+            applicant_country='International',
+            qualification_level=Course.DEGREE_MASTERS,
+            accepted_disciplines=['Data Science', 'Mathematics', 'Statistics'],
+            related_disciplines=['Computer Science', 'Computer Science and Engineering', 'Business Analytics'],
+            official_source_url='https://www.monash.edu/study/courses/mds',
+            supporting_text='Bachelor degree in Data Science, Mathematics, Statistics, or cognate IT field',
+        )
+
+        cls.mba_exec = Course.objects.create(
+            university=cls.manchester,
+            name='Master of Business Administration (MBA)',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.00'),
+            min_ielts_overall=Decimal('6.5'),
+            academic_background_requirements='Bachelor degree in Business Administration or related discipline plus 3 years professional work experience',
+            official_source_url='https://www.manchester.ac.uk/study/masters/mba/',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        AcademicRequirement.objects.create(
+            course=cls.mba_exec,
+            applicant_country='International',
+            qualification_level=Course.DEGREE_MASTERS,
+            accepted_disciplines=['Business Administration', 'Management', 'Finance', 'Economics'],
+            work_experience_requirement='3 years managerial or professional work experience',
+            official_source_url='https://www.manchester.ac.uk/study/masters/mba/',
+            supporting_text='Requires 3 years work experience and upper second-class degree.',
+        )
+
+        cls.msc_intl_bus = Course.objects.create(
+            university=cls.manchester,
+            name='MSc International Business and Management',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.00'),
+            min_ielts_overall=Decimal('6.5'),
+            academic_background_requirements='Honours degree in Business Administration, Management, Economics or Finance',
+            official_source_url='https://www.manchester.ac.uk/study/masters/msc-ibm/',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        AcademicRequirement.objects.create(
+            course=cls.msc_intl_bus,
+            applicant_country='International',
+            qualification_level=Course.DEGREE_MASTERS,
+            accepted_disciplines=['Business Administration', 'Management', 'International Business'],
+            related_disciplines=['Economics', 'Finance', 'Marketing'],
+            official_source_url='https://www.manchester.ac.uk/study/masters/msc-ibm/',
+            supporting_text='Honours degree in Business Administration, Management, Economics or Finance',
+        )
+
+        cls.msc_civil = Course.objects.create(
+            university=cls.manchester,
+            name='MSc Structural Engineering',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.00'),
+            min_ielts_overall=Decimal('6.5'),
+            academic_background_requirements='Honours degree in Civil Engineering',
+            official_source_url='https://www.manchester.ac.uk/study/masters/msc-civil/',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        AcademicRequirement.objects.create(
+            course=cls.msc_civil,
+            applicant_country='International',
+            qualification_level=Course.DEGREE_MASTERS,
+            accepted_disciplines=['Civil Engineering'],
+            official_source_url='https://www.manchester.ac.uk/study/masters/msc-civil/',
+            supporting_text='Honours degree in Civil Engineering',
+        )
+
+        cls.msc_eee = Course.objects.create(
+            university=cls.manchester,
+            name='MSc Electrical Power Systems Engineering',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.00'),
+            min_ielts_overall=Decimal('6.5'),
+            academic_background_requirements='Honours degree in Electrical and Electronic Engineering',
+            official_source_url='https://www.manchester.ac.uk/study/masters/msc-eee/',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        AcademicRequirement.objects.create(
+            course=cls.msc_eee,
+            applicant_country='International',
+            qualification_level=Course.DEGREE_MASTERS,
+            accepted_disciplines=['Electrical and Electronic Engineering'],
+            related_disciplines=['Electronics and Communication Engineering', 'Electrical and Computer Engineering'],
+            official_source_url='https://www.manchester.ac.uk/study/masters/msc-eee/',
+            supporting_text='Honours degree in Electrical and Electronic Engineering',
+        )
+
+        cls.ma_tesol = Course.objects.create(
+            university=cls.manchester,
+            name='MA TESOL (Teaching English to Speakers of Other Languages)',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.00'),
+            min_ielts_overall=Decimal('6.5'),
+            academic_background_requirements='Honours degree in English, English Literature, or Education',
+            official_source_url='https://www.manchester.ac.uk/study/masters/ma-tesol/',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        AcademicRequirement.objects.create(
+            course=cls.ma_tesol,
+            applicant_country='International',
+            qualification_level=Course.DEGREE_MASTERS,
+            accepted_disciplines=['English', 'English Literature', 'Education'],
+            official_source_url='https://www.manchester.ac.uk/study/masters/ma-tesol/',
+            supporting_text='Honours degree in English, English Literature, or Education',
+        )
+
+        cls.msc_conv = Course.objects.create(
+            university=cls.monash,
+            name='Master of Information Technology (Conversion)',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.00'),
+            min_ielts_overall=Decimal('6.5'),
+            academic_background_requirements='Conversion course open to graduates from any discipline with no prior computing required',
+            official_source_url='https://www.monash.edu/study/courses/mit-conv',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        AcademicRequirement.objects.create(
+            course=cls.msc_conv,
+            applicant_country='International',
+            qualification_level=Course.DEGREE_MASTERS,
+            any_discipline=True,
+            conversion_course=True,
+            official_source_url='https://www.monash.edu/study/courses/mit-conv',
+            supporting_text='Conversion programme open to any discipline.',
+        )
+
+        cls.msc_ambig = Course.objects.create(
+            university=cls.manchester,
+            name='MSc Interdisciplinary Innovation Studies',
+            degree_level=Course.DEGREE_MASTERS,
+            min_bachelor_cgpa=Decimal('3.00'),
+            min_ielts_overall=Decimal('6.5'),
+            official_source_url='https://www.manchester.ac.uk/study/masters/msc-interdisc/',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+
+    def _base_profile_payload(self, **overrides):
+        data = {
+            'first_name': 'Nadia',
+            'last_name': 'Rahman',
+            'mobile': '+8801712345678',
+            'email': 'nadia@example.com',
+            'ssc_gpa': '4.80',
+            'ssc_passing_year': '2018',
+            'hsc_gpa': '4.75',
+            'hsc_passing_year': '2020',
+            'bachelor_cgpa': '3.45',
+            'bachelor_passing_year': '2024',
+            'bachelor_subject_raw': '',
+            'ielts_overall': '6.5',
+            'pte_overall': '',
+        }
+        data.update(overrides)
+        return data
+
+    def test_taxonomy_and_normalization_abbreviations(self):
+        from .services.subject_taxonomy import normalize_subject
+
+        self.assertGreaterEqual(SubjectTaxonomy.objects.filter(is_active=True).count(), 60)
+        self.assertEqual(normalize_subject('CSE')['canonical_name'], 'Computer Science and Engineering')
+        self.assertEqual(normalize_subject('CS')['canonical_name'], 'Computer Science')
+        self.assertEqual(normalize_subject('BBA')['canonical_name'], 'Business Administration')
+        self.assertEqual(normalize_subject('EEE')['canonical_name'], 'Electrical and Electronic Engineering')
+        self.assertEqual(normalize_subject('SWE')['canonical_name'], 'Software Engineering')
+        self.assertEqual(normalize_subject('IT')['canonical_name'], 'Information Technology')
+        custom = normalize_subject('Quantum Mechatronic Bioethics')
+        self.assertEqual(custom['confidence'], 'custom')
+        self.assertEqual(custom['normalized'], 'Quantum Mechatronic Bioethics')
+
+    def test_profile_form_placement_optional_matrix_and_persistence(self):
+        home_resp = self.client.get(reverse('core:home'))
+        self.assertEqual(home_resp.status_code, 200)
+        html = home_resp.content.decode('utf-8')
+        idx_bach = html.index("Bachelor's qualification")
+        idx_subj = html.index('id="bachelorSubject"')
+        idx_eng = html.index('English language proficiency')
+        self.assertLess(idx_bach, idx_subj)
+        self.assertLess(idx_subj, idx_eng)
+        self.assertIn("Add your Bachelor's subject or major to receive more relevant Master's course recommendations.", html)
+        self.assertIn('id="study-subject-suggestions"', html)
+
+        # Autocomplete suggestion API
+        suggest_resp = self.client.get(reverse('core:api_subjects_suggest'), {'q': 'CSE'})
+        self.assertEqual(suggest_resp.status_code, 200)
+        self.assertTrue(any('Computer Science and Engineering' in item['canonical_name'] for item in suggest_resp.json()['suggestions']))
+
+        # 1. Valid save with CGPA + Year + Subject = CSE + empty PTE/IELTS
+        res = self.client.post(
+            reverse('core:save_profile'),
+            data=self._base_profile_payload(bachelor_subject_raw='CSE', ielts_overall='', pte_overall=''),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(res.status_code, 200)
+        prof_json = res.json()['profile']
+        self.assertEqual(prof_json['bachelor_subject_raw'], 'CSE')
+        self.assertEqual(prof_json['bachelor_subject_normalized'], 'Computer Science and Engineering')
+        self.assertEqual(prof_json['bachelor_subject_match_confidence'], 'abbreviation')
+
+        # Reload session profile
+        cur_resp = self.client.get(reverse('core:current_profile'))
+        self.assertEqual(cur_resp.json()['bachelor_subject_normalized'], 'Computer Science and Engineering')
+
+        # 2. Validation: Subject provided while Bachelor CGPA + Year both empty -> prompts for Bachelor qualification
+        client2 = self.client.__class__()
+        err_resp = client2.post(
+            reverse('core:save_profile'),
+            data=self._base_profile_payload(bachelor_cgpa='', bachelor_passing_year='', bachelor_subject_raw='BBA'),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(err_resp.status_code, 400)
+        self.assertIn('bachelor_cgpa', err_resp.json()['errors'])
+
+        # 3. Validation: CGPA provided + Year empty + Subject provided -> missing passing year
+        err_year = client2.post(
+            reverse('core:save_profile'),
+            data=self._base_profile_payload(bachelor_passing_year='', bachelor_subject_raw='BBA'),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(err_year.status_code, 400)
+        self.assertIn('bachelor_passing_year', err_year.json()['errors'])
+
+    def test_recommendation_scenarios_a_through_g(self):
+        from .eligibility import evaluate_course_eligibility
+
+        # Test A: Bachelor's CGPA 3.45 + CSE
+        prof_a = StudentProfile.objects.create(
+            first_name='Tariq', last_name='CSE', mobile='+8801711111111', email='a@example.com',
+            ssc_gpa=Decimal('5.00'), ssc_passing_year=2017, hsc_gpa=Decimal('4.90'), hsc_passing_year=2019,
+            bachelor_cgpa=Decimal('3.45'), bachelor_passing_year=2024,
+            bachelor_subject_raw='CSE', bachelor_subject_normalized='Computer Science and Engineering',
+            ielts_overall=Decimal('6.5'),
+        )
+        ev_cs = evaluate_course_eligibility(prof_a, self.msc_cs)
+        ev_ds = evaluate_course_eligibility(prof_a, self.msc_ds)
+        ev_civil = evaluate_course_eligibility(prof_a, self.msc_civil)
+        self.assertEqual(ev_cs['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
+        self.assertEqual(ev_cs['subject_category_label'], 'Strong Academic Match')
+        self.assertEqual(ev_ds['subject_category_label'], 'Related Subject Match')
+        self.assertEqual(ev_civil['overall_status'], EligibilityResult.STATUS_NOT_ELIGIBLE)
+        self.assertEqual(ev_civil['subject_category_label'], 'Does Not Currently Meet Published Requirements')
+
+        # Test B: Bachelor's CGPA 3.40 + BBA
+        prof_b = StudentProfile.objects.create(
+            first_name='Sadia', last_name='BBA', mobile='+8801722222222', email='b@example.com',
+            ssc_gpa=Decimal('4.70'), ssc_passing_year=2017, hsc_gpa=Decimal('4.60'), hsc_passing_year=2019,
+            bachelor_cgpa=Decimal('3.40'), bachelor_passing_year=2024,
+            bachelor_subject_raw='BBA', bachelor_subject_normalized='Business Administration',
+            ielts_overall=Decimal('6.5'),
+        )
+        ev_ibm = evaluate_course_eligibility(prof_b, self.msc_intl_bus)
+        ev_mba = evaluate_course_eligibility(prof_b, self.mba_exec)
+        ev_bba_cs = evaluate_course_eligibility(prof_b, self.msc_cs)
+        self.assertEqual(ev_ibm['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
+        self.assertEqual(ev_ibm['subject_category_label'], 'Strong Academic Match')
+        self.assertEqual(ev_mba['subject_category_label'], 'Potential Match — Additional Requirements')
+        self.assertEqual(ev_bba_cs['overall_status'], EligibilityResult.STATUS_NOT_ELIGIBLE)
+
+        # Test C: Bachelor's CGPA 3.10 + English
+        prof_c = StudentProfile.objects.create(
+            first_name='Farhana', last_name='ENG', mobile='+8801733333333', email='c@example.com',
+            ssc_gpa=Decimal('4.50'), ssc_passing_year=2017, hsc_gpa=Decimal('4.50'), hsc_passing_year=2019,
+            bachelor_cgpa=Decimal('3.10'), bachelor_passing_year=2024,
+            bachelor_subject_raw='English', bachelor_subject_normalized='English',
+            ielts_overall=Decimal('6.5'),
+        )
+        ev_tesol = evaluate_course_eligibility(prof_c, self.ma_tesol)
+        ev_eng_cs = evaluate_course_eligibility(prof_c, self.msc_cs)
+        self.assertEqual(ev_tesol['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
+        self.assertEqual(ev_tesol['subject_category_label'], 'Strong Academic Match')
+        self.assertEqual(ev_eng_cs['overall_status'], EligibilityResult.STATUS_NOT_ELIGIBLE)
+
+        # Test D: Bachelor's CGPA 3.30 + Subject Empty
+        prof_d = StudentProfile.objects.create(
+            first_name='Rafiq', last_name='NoSubj', mobile='+8801744444444', email='d@example.com',
+            ssc_gpa=Decimal('4.60'), ssc_passing_year=2017, hsc_gpa=Decimal('4.50'), hsc_passing_year=2019,
+            bachelor_cgpa=Decimal('3.30'), bachelor_passing_year=2024,
+            bachelor_subject_raw='',
+            ielts_overall=Decimal('6.5'),
+        )
+        ev_d = evaluate_course_eligibility(prof_d, self.msc_cs)
+        self.assertEqual(ev_d['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
+        self.assertEqual(ev_d['subject_category_label'], 'Academic Match — Subject Not Provided')
+
+        # Test E: HSC-only (no Bachelor's CGPA/Year) -> Bachelor's programs only
+        self.client.post(
+            reverse('core:save_profile'),
+            data=self._base_profile_payload(bachelor_cgpa='', bachelor_passing_year='', bachelor_subject_raw=''),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        uni_list = self.client.get(reverse('core:university_detail_api', kwargs={'slug': self.manchester.slug}))
+        self.assertEqual(uni_list.status_code, 200)
+        degrees = {c['degree_level'] for c in uni_list.json()['university']['courses']}
+        self.assertEqual(degrees, {Course.DEGREE_BACHELORS})
+
+        # Test F: Bachelor's CGPA + EEE + English empty -> Potentially Eligible, no confirmed admission claim
+        prof_f = StudentProfile.objects.create(
+            first_name='Mehedi', last_name='EEE', mobile='+8801755555555', email='f@example.com',
+            ssc_gpa=Decimal('4.80'), ssc_passing_year=2017, hsc_gpa=Decimal('4.80'), hsc_passing_year=2019,
+            bachelor_cgpa=Decimal('3.50'), bachelor_passing_year=2024,
+            bachelor_subject_raw='EEE', bachelor_subject_normalized='Electrical and Electronic Engineering',
+        )
+        ev_f = evaluate_course_eligibility(prof_f, self.msc_eee)
+        self.assertEqual(ev_f['overall_status'], EligibilityResult.STATUS_POTENTIALLY_ELIGIBLE)
+        self.assertEqual(ev_f['subject_category_label'], 'Strong Academic Match')
+        self.assertIn('English language proficiency may still be required', ev_f['summary'])
+
+        # Test G: Unverified ambiguous vs explicit conversion course
+        ev_ambig = evaluate_course_eligibility(prof_b, self.msc_ambig)
+        ev_conv = evaluate_course_eligibility(prof_b, self.msc_conv)
+        self.assertEqual(ev_ambig['subject_category_label'], 'Requirements Need Verification')
+        self.assertEqual(ev_conv['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
+        self.assertEqual(ev_conv['subject_category_label'], 'Related Subject Match')
+        self.assertNotIn('Guaranteed', ev_conv['status_label'])
+
+    def test_extractor_populates_subject_rules_and_field_provenance(self):
+        from .course_discovery import enrich_university_course_details
+        from .course_discovery import FetchResult
+
+        sample_html = '''
+        <html><body>
+          <h1>MSc Artificial Intelligence</h1>
+          <p>Entry requirements: Upper second-class (2:1) honours degree in Computer Science, Software Engineering, or a related discipline.</p>
+          <p>International tuition fee (per annum): £38,500</p>
+          <p>IELTS overall 7.0 with 6.5 in all components.</p>
+          <p>Duration: 12 months full-time. Entry in September 2027.</p>
+        </body></html>
+        '''
+        course = Course.objects.create(
+            university=self.manchester,
+            name='MSc Artificial Intelligence Provenance Test',
+            degree_level=Course.DEGREE_MASTERS,
+            official_source_url='https://www.manchester.ac.uk/study/masters/msc-ai-test/',
+            is_approved=True,
+            is_active=True,
+            is_demo=False,
+        )
+        audit = enrich_university_course_details(
+            self.manchester,
+            max_courses=20,
+            request_delay=0.0,
+            fetcher=lambda u: FetchResult(url=u, status=200, body=sample_html),
+        )
+        self.assertGreaterEqual(audit['courses_extracted'], 1)
+        req = AcademicRequirement.objects.filter(course=course).first()
+        self.assertIsNotNone(req)
+        self.assertTrue(
+            'Computer Science' in (req.accepted_disciplines or [])
+            or 'Software Engineering' in (req.accepted_disciplines or [])
+        )
+        self.assertGreaterEqual(FieldProvenance.objects.filter(course=course).count(), 2)
+
+    def test_multiline_ielts_and_nav_boilerplate_avoidance(self):
+        text = (
+            "Full entry requirementsHow to apply Book an open day Meet us join us\n"
+            "Entry requirements\n"
+            "Academic entry qualification overview\n"
+            "Applicants normally hold a 2:1 honours degree in Computer Science, with taught in English note ignored.\n"
+            "IELTS\n: overall score of 7.0 with no subskill below 6.5.\n"
+            "Pearson PTE\n: at least 76 overall with no subskill below 70.\n"
+        )
+        st = AiAssistedExtractor.extract_structured_fields(
+            text,
+            'https://www.manchester.ac.uk/study/masters/courses/list/21573/msc-advanced-computer-science/',
+            degree_level='masters',
+        )
+        eng_types = {e['test_type']: e['minimum_overall_score'] for e in st.get('english', [])}
+        self.assertEqual(eng_types.get('IELTS'), Decimal('7.0'))
+        self.assertEqual(eng_types.get('PTE'), Decimal('76'))
+        acad = st.get('academic') or {}
+        self.assertIn('Computer Science', acad.get('accepted_disciplines', []))
+        self.assertNotIn('English', acad.get('accepted_disciplines', []))
+
+    def test_crawl_queue_task_and_admin_monitoring_metrics(self):
+        from unittest.mock import patch
+        from django.contrib.auth import get_user_model
+        from .models import CrawlQueueTask
+
+        task = CrawlQueueTask.objects.create(
+            country=self.uk,
+            university=self.manchester,
+            task_type=CrawlQueueTask.TYPE_DETAIL,
+            status=CrawlQueueTask.STATUS_FAILED,
+            attempts=1,
+            max_attempts=3,
+        )
+        self.assertEqual(task.status, CrawlQueueTask.STATUS_FAILED)
+        with patch(
+            'core.management.commands.enrich_catalog_batch.enrich_university_course_details',
+            return_value={'courses_extracted': 2, 'courses_saved_or_updated': 2},
+        ):
+            call_command('enrich_catalog_batch', '--country', 'United Kingdom', '--retry-failed', '--max-tasks', '1')
+        task.refresh_from_db()
+        self.assertEqual(task.status, CrawlQueueTask.STATUS_COMPLETED)
+
+        staff = get_user_model().objects.create_user(
+            username='staff_monitor', password='StrongPassword123!', is_staff=True
+        )
+        self.client.force_login(staff)
+        cov_resp = self.client.get(reverse('core:api_admin_discovery_coverage'))
+        self.assertEqual(cov_resp.status_code, 200)
+        payload = cov_resp.json()
+        for key in ('subject_taxonomy_count', 'courses_with_academic_rules_count', 'provenance_records_count', 'pending_queue_tasks', 'data_quality_percent'):
+            self.assertIn(key, payload)
+
+

@@ -1,6 +1,8 @@
 from django import forms
+from django.utils import timezone
 
-from .models import RequirementTemplate, StudentProfile, University
+from .models import RequirementTemplate, StudentProfile, SubjectTaxonomy, University
+from .services.subject_taxonomy import normalize_subject
 
 
 class StudentProfileForm(forms.ModelForm):
@@ -19,7 +21,9 @@ class StudentProfileForm(forms.ModelForm):
             'hsc_passing_year',
             'bachelor_cgpa',
             'bachelor_passing_year',
+            'bachelor_subject_raw',
             'ielts_overall',
+            'pte_overall',
         ]
         widgets = {
             'first_name': forms.TextInput(attrs={
@@ -91,15 +95,57 @@ class StudentProfileForm(forms.ModelForm):
                 'max': '2035',
                 'placeholder': 'e.g. 2025',
             }),
+            'bachelor_subject_raw': forms.TextInput(attrs={
+                'id': 'bachelorSubject',
+                'placeholder': 'e.g. Computer Science, CSE, BBA, Economics',
+                'autocomplete': 'off',
+                'role': 'combobox',
+                'aria-autocomplete': 'list',
+                'aria-expanded': 'false',
+                'aria-controls': 'bachelorSubjectListbox',
+            }),
             'ielts_overall': forms.NumberInput(attrs={
                 'id': 'ielts',
                 'min': '0',
                 'max': '9',
                 'step': '0.5',
-                'placeholder': 'e.g. 6.5',
-                'required': True,
+                'placeholder': 'e.g. 6.5 (Optional)',
+            }),
+            'pte_overall': forms.NumberInput(attrs={
+                'id': 'pte',
+                'min': '10',
+                'max': '90',
+                'step': '1',
+                'placeholder': 'e.g. 58 (Optional)',
             }),
         }
+
+    def clean_bachelor_subject_raw(self):
+        return (self.cleaned_data.get('bachelor_subject_raw') or '').strip()
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        raw_subject = (instance.bachelor_subject_raw or '').strip()
+        if raw_subject:
+            norm = normalize_subject(raw_subject)
+            instance.bachelor_subject_raw = norm['raw']
+            instance.bachelor_subject_normalized = norm['normalized']
+            instance.bachelor_subject_taxonomy = (
+                SubjectTaxonomy.objects.filter(pk=norm['taxonomy_id']).first()
+                if norm.get('taxonomy_id')
+                else None
+            )
+            instance.bachelor_subject_match_confidence = norm['confidence']
+            instance.bachelor_subject_updated_at = timezone.now()
+        else:
+            instance.bachelor_subject_raw = ''
+            instance.bachelor_subject_normalized = ''
+            instance.bachelor_subject_taxonomy = None
+            instance.bachelor_subject_match_confidence = ''
+            instance.bachelor_subject_updated_at = None
+        if commit:
+            instance.save()
+        return instance
 
     def clean_first_name(self):
         value = self.cleaned_data['first_name'].strip()

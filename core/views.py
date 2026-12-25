@@ -1,14 +1,54 @@
-from django.db.models import Prefetch
-from django.http import JsonResponse
-from django.shortcuts import redirect, render
-from django.views.decorators.cache import never_cache
-from django.views.decorators.http import require_GET, require_POST
+import json
 
+from django.contrib.admin.views.decorators import staff_member_required
+from django.core.cache import cache
+from django.core.paginator import Paginator
+from django.db.models import Prefetch, Q
+from django.http import JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.templatetags.static import static
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
+
+from .course_discovery import run_university_discovery_sync
+from .eligibility import (
+    ADMISSION_DISCLAIMER,
+    NO_ENGLISH_NOTICE,
+    STATUS_ELIGIBLE,
+    STATUS_INSUFFICIENT_INFO,
+    STATUS_NOT_ELIGIBLE,
+    STATUS_POTENTIALLY_ELIGIBLE,
+    STATUS_PRIORITY,
+    UniversityMatchingService,
+    persist_profile_eligibility_results,
+)
 from .forms import StudentProfileForm
-from .models import Country, Course, StudentProfile, University
+from .models import (
+    AcademicRequirement,
+    Campus,
+    Country,
+    CountryDiscoveryCoverage,
+    Course,
+    CrawlQueueTask,
+    DiscoveryJob,
+    Scholarship,
+    SourceCheckLog,
+    SourceSyncRun,
+    StudentProfile,
+    SubjectTaxonomy,
+    SynchronizationJob,
+    SyncSettings,
+    University,
+    FieldProvenance,
+)
+from .qs_rankings import sync_qs_rankings
+from .services.subject_taxonomy import get_subject_suggestions
+from .services.university_discovery import UniversityDataCollector, UniversityDiscoveryService
 
 SESSION_PROFILE_KEY = 'student_profile_id'
 ALLOWED_SCREENS = {'home', 'form', 'countries'}
+PUBLIC_CATALOG_CACHE_KEY = 'studypath_public_catalog_v1'
+PUBLIC_CATALOG_CACHE_TTL = 300
 
 
 def _get_session_profile(request):
@@ -39,25 +79,86 @@ def _serialize_profile(profile):
         'bachelor_passing_year': (
             str(profile.bachelor_passing_year) if profile.bachelor_passing_year is not None else ''
         ),
-        'ielts_overall': f'{profile.ielts_overall:.1f}',
+        'bachelor_subject_raw': profile.bachelor_subject_raw,
+        'bachelor_subject_normalized': profile.bachelor_subject_normalized,
+        'bachelor_subject_discipline': (
+            profile.bachelor_subject_taxonomy.discipline
+            if profile.bachelor_subject_taxonomy_id
+            else ''
+        ),
+        'bachelor_subject_match_confidence': profile.bachelor_subject_match_confidence,
+        'ielts_overall': f'{profile.ielts_overall:.1f}' if profile.ielts_overall is not None else '',
+        'pte_overall': str(profile.pte_overall) if profile.pte_overall is not None else '',
+        'has_english_test': profile.has_english_test,
         'study_level': profile.study_level,
     }
 
 
-def _serialize_course(course):
+COUNTRY_FLAG_CODES = {
+    'australia': 'au',
+    'united-kingdom': 'gb',
+    'canada': 'ca',
+    'new-zealand': 'nz',
+    'malaysia': 'my',
+    'south-korea': 'kr',
+}
+
+
+def _country_flag_url(country):
+    code = COUNTRY_FLAG_CODES.get(country.slug) or COUNTRY_FLAG_CODES.get(
+        country.name.lower().replace(' ', '-')
+    )
+    if code:
+        return static(f'core/flags/{code}.svg')
+    return ''
+
+
+def _serialize_scholarship(scholarship):
+    return {
+        'id': scholarship.pk,
+        'course_id': scholarship.course_id,
+        'name': scholarship.name,
+        'amount_or_percentage': scholarship.amount_or_percentage,
+        'eligibility_criteria': scholarship.eligibility_criteria,
+        'min_gpa_cgpa': f'{scholarship.min_gpa_cgpa:.2f}' if scholarship.min_gpa_cgpa is not None else '',
+        'grading_scale': scholarship.grading_scale,
+        'deadline': scholarship.deadline,
+        'benefits': scholarship.benefits,
+        'official_website': scholarship.official_website,
+        'verification_date': scholarship.verification_date.isoformat() if scholarship.verification_date else '',
+    }
+
+
+def _serialize_course(course, university_scholarships=None, eligibility=None):
     """Serialize a Course record with empty strings for unverified/unavailable fields."""
+    course_scholarships = [
+        _serialize_scholarship(s)
+        for s in (university_scholarships or [])
+        if s.course_id in (None, course.pk)
+    ]
     return {
         'id': course.pk,
         'name': course.name,
+        'program_code': course.program_code,
         'degree_level': course.degree_level,
         'degree_label': course.get_degree_level_display(),
+        'faculty_department': course.faculty_department,
+        'course_overview': course.course_overview,
+        'study_mode': course.study_mode,
         'tuition_fee': f'{course.tuition_fee:,.2f}' if course.tuition_fee is not None else '',
         'currency': course.currency,
         'tuition_academic_year': course.tuition_academic_year,
         'tuition_fee_period': course.tuition_fee_period,
+        'total_program_fee': (
+            f'{course.total_program_fee:,.2f}' if course.total_program_fee is not None else ''
+        ),
+        'additional_mandatory_fees': course.additional_mandatory_fees,
+        'tuition_source_url': course.tuition_source_url,
         'duration': course.duration,
         'campus': course.campus,
         'intake': course.intake,
+        'application_opening_date': course.application_opening_date,
+        'application_deadline': course.application_deadline,
         'min_ielts_overall': f'{course.min_ielts_overall:.1f}' if course.min_ielts_overall is not None else '',
         'min_ielts_listening': (
             f'{course.min_ielts_listening:.1f}' if course.min_ielts_listening is not None else ''
@@ -67,28 +168,160 @@ def _serialize_course(course):
         'min_ielts_speaking': (
             f'{course.min_ielts_speaking:.1f}' if course.min_ielts_speaking is not None else ''
         ),
+        'ielts_test_type': course.ielts_test_type,
+        'min_pte_overall': str(course.min_pte_overall) if course.min_pte_overall is not None else '',
+        'min_pte_band_notes': course.min_pte_band_notes,
+        'moi_policy': course.moi_policy,
+        'moi_policy_label': course.get_moi_policy_display(),
+        'moi_notes': course.moi_notes,
+        'moi_source_url': course.moi_source_url,
+        'min_ssc_gpa': f'{course.min_ssc_gpa:.2f}' if course.min_ssc_gpa is not None else '',
+        'min_hsc_gpa': f'{course.min_hsc_gpa:.2f}' if course.min_hsc_gpa is not None else '',
+        'min_bachelor_cgpa': f'{course.min_bachelor_cgpa:.2f}' if course.min_bachelor_cgpa is not None else '',
         'min_gpa_cgpa': f'{course.min_gpa_cgpa:.2f}' if course.min_gpa_cgpa is not None else '',
         'grading_scale': course.grading_scale,
         'academic_background_requirements': course.academic_background_requirements,
+        'subject_prerequisites': course.subject_prerequisites,
+        'additional_requirements': course.additional_requirements,
         'scholarship_details': course.scholarship_details,
+        'scholarships': course_scholarships,
         'official_source_url': course.official_source_url,
+        'entry_requirements_source_url': course.entry_requirements_source_url,
+        'english_requirements_source_url': course.english_requirements_source_url,
+        'scholarship_source_url': course.scholarship_source_url,
+        'application_portal_url': course.application_portal_url,
         'verification_date': course.verification_date.isoformat() if course.verification_date else '',
+        'is_verified': course.is_verified,
         'is_demo': course.is_demo,
+        'eligibility': eligibility,
     }
 
 
-def _build_catalog_payload():
-    """Fetch active Countries, Universities, and Courses from SQLite (no student PII)."""
+def _serialize_university_dict(u, relevant_courses, scholarships, campuses, uni_rec, include_courses=True):
+    course_evals = uni_rec['course_evaluations'] if uni_rec else {}
+    aliases = [a.alias_name for a in getattr(u, 'all_aliases', [])]
+    resolved_logo = static(u.logo_storage_path) if getattr(u, 'logo_storage_path', '') else u.logo_url
+    data = {
+        'id': u.slug,
+        'name': u.name,
+        'local_name': u.local_name,
+        'aliases': aliases,
+        'country': u.country.name,
+        'country_label': u.country.short_label,
+        'location': u.campus_location,
+        'city': u.city,
+        'state_province': u.state_province,
+        'logo_url': resolved_logo,
+        'official_website': u.official_website,
+        'official_domain': u.official_domain,
+        'admission_website': u.admission_website,
+        'international_page_url': u.international_page_url,
+        'application_portal_url': u.application_portal_url,
+        'recognition_source_name': u.recognition_source_name,
+        'recognition_source_url': u.recognition_source_url,
+        'qs_ranking': u.qs_ranking,
+        'qs_rank_display': u.qs_rank_display or (f'#{u.qs_ranking}' if u.qs_ranking else ''),
+        'qs_ranking_year': u.qs_ranking_year,
+        'qs_source_url': u.qs_source_url,
+        'qs_last_checked_at': u.qs_last_checked_at.isoformat() if u.qs_last_checked_at else '',
+        'ranking_status': u.ranking_status,
+        'last_verified_date': u.last_verified_date.isoformat() if u.last_verified_date else '',
+        'recognition_status': u.recognition_status,
+        'verification_status': u.verification_status,
+        'is_demo': u.is_demo,
+        'relevant_courses_count': len(relevant_courses),
+        'campuses': [
+            {
+                'name': camp.name,
+                'city': camp.city,
+                'state_province': camp.state_province,
+                'is_main': camp.is_main,
+            }
+            for camp in campuses
+        ],
+        'scholarships': [_serialize_scholarship(s) for s in scholarships],
+        'recommendation': {
+            'overall_status': uni_rec['overall_status'],
+            'match_status': uni_rec.get('match_status', ''),
+            'status_label': uni_rec['status_label'],
+            'priority_courses_count': uni_rec['priority_courses_count'],
+            'matching_courses_count': uni_rec.get('matching_courses_count', uni_rec['total_courses_count']),
+            'total_courses_count': uni_rec['total_courses_count'],
+            'eligible_count': uni_rec['eligible_count'],
+            'potentially_eligible_count': uni_rec['potentially_eligible_count'],
+        }
+        if uni_rec
+        else None,
+    }
+    if include_courses:
+        ordered_courses = list(relevant_courses)
+        if course_evals:
+            ordered_courses.sort(
+                key=lambda c: (
+                    STATUS_PRIORITY.get(course_evals.get(c.pk, {}).get('overall_status'), 9),
+                    -(course_evals.get(c.pk, {}).get('subject_score', 0)),
+                    c.name.lower(),
+                )
+            )
+        data['courses'] = [
+            _serialize_course(
+                course,
+                university_scholarships=scholarships,
+                eligibility=course_evals.get(course.pk),
+            )
+            for course in ordered_courses
+        ]
+    return data
+
+
+def _build_catalog_payload(student_profile=None, persist_eligibility=False, only_with_courses=False):
+    """
+    Fetch active Countries, Universities, Courses, and Scholarships from DB (no student PII).
+    When student_profile is provided, applies strict backend degree-level filtering
+    (Bachelor's-only or Master's-only) and computes per-course/per-university eligibility.
+    """
+    if student_profile is None and not only_with_courses:
+        cached = cache.get(PUBLIC_CATALOG_CACHE_KEY)
+        if cached is not None:
+            return cached
+
     countries_qs = Country.objects.filter(is_active=True)
+    target_degree = student_profile.study_level if student_profile is not None else None
+    courses_qs = Course.objects.filter(is_active=True, is_approved=True)
+    if target_degree is not None:
+        courses_qs = courses_qs.filter(degree_level=target_degree)
+    courses_qs = courses_qs.prefetch_related(
+        Prefetch(
+            'academic_requirements',
+            queryset=AcademicRequirement.objects.all(),
+            to_attr='prefetched_academic_requirements',
+        )
+    ).order_by('degree_level', 'name')
+
     active_courses_prefetch = Prefetch(
         'courses',
-        queryset=Course.objects.filter(is_active=True, is_approved=True).order_by('degree_level', 'name'),
+        queryset=courses_qs,
         to_attr='active_courses',
     )
+    active_scholarships_prefetch = Prefetch(
+        'scholarships',
+        queryset=Scholarship.objects.filter(is_active=True).order_by('name'),
+        to_attr='active_scholarships',
+    )
+    campuses_prefetch = Prefetch(
+        'campuses',
+        queryset=Campus.objects.order_by('-is_main', 'name'),
+        to_attr='all_campuses',
+    )
+    universities_qs = University.objects.filter(is_active=True, country__is_active=True)
+    if only_with_courses:
+        course_q = Q(courses__is_active=True, courses__is_approved=True)
+        if target_degree is not None:
+            course_q &= Q(courses__degree_level=target_degree)
+        universities_qs = universities_qs.filter(course_q).distinct()
     universities_qs = (
-        University.objects.filter(is_active=True, country__is_active=True)
-        .select_related('country')
-        .prefetch_related(active_courses_prefetch)
+        universities_qs.select_related('country')
+        .prefetch_related(active_courses_prefetch, active_scholarships_prefetch, campuses_prefetch, 'aliases')
         .order_by('name')
     )
 
@@ -98,36 +331,66 @@ def _build_catalog_payload():
             'slug': c.slug,
             'label': c.short_label,
             'flag': c.flag_emoji,
+            'flag_url': _country_flag_url(c),
         }
         for c in countries_qs
     ]
 
-    universities_data = [
-        {
-            'id': u.slug,
-            'name': u.name,
-            'country': u.country.name,
-            'country_label': u.country.short_label,
-            'location': u.campus_location,
-            'official_website': u.official_website,
-            'qs_ranking': u.qs_ranking,
-            'qs_ranking_year': u.qs_ranking_year,
-            'last_verified_date': u.last_verified_date.isoformat() if u.last_verified_date else '',
-            'is_demo': u.is_demo,
-            'courses': [_serialize_course(course) for course in u.active_courses],
-        }
-        for u in universities_qs
-    ]
+    evaluated_pairs = []
+    universities_entries = []
 
-    return {
+    for u in universities_qs:
+        scholarships = getattr(u, 'active_scholarships', [])
+        campuses = getattr(u, 'all_campuses', [])
+        u.all_aliases = list(u.aliases.all())
+        relevant_courses = getattr(u, 'active_courses', [])
+        uni_rec = (
+            UniversityMatchingService.match_university(
+                student_profile,
+                u,
+                relevant_courses,
+                scholarships=scholarships,
+            )
+            if student_profile is not None
+            else None
+        )
+        course_evals = uni_rec['course_evaluations'] if uni_rec else {}
+
+        if student_profile is not None:
+            for c in relevant_courses:
+                if c.pk in course_evals:
+                    evaluated_pairs.append((c, course_evals[c.pk]))
+
+        uni_dict = _serialize_university_dict(
+            u,
+            relevant_courses=relevant_courses,
+            scholarships=scholarships,
+            campuses=campuses,
+            uni_rec=uni_rec,
+            include_courses=True,
+        )
+        sort_key = uni_rec['sort_key'] if uni_rec else (0, 0, 0, 0, u.qs_ranking or 999999, u.name.lower())
+        universities_entries.append((sort_key, uni_dict))
+
+    if student_profile is not None:
+        universities_entries.sort(key=lambda item: item[0])
+        if persist_eligibility and evaluated_pairs:
+            persist_profile_eligibility_results(student_profile, evaluated_pairs)
+
+    payload = {
         'countries': countries_data,
-        'universities': universities_data,
+        'universities': [item[1] for item in universities_entries],
+        'no_english_notice': NO_ENGLISH_NOTICE,
+        'admission_disclaimer': ADMISSION_DISCLAIMER,
     }
+    if student_profile is None and not only_with_courses:
+        cache.set(PUBLIC_CATALOG_CACHE_KEY, payload, PUBLIC_CATALOG_CACHE_TTL)
+    return payload
 
 
 @never_cache
 def home(request):
-    """Render the StudyPath BD interface with the session profile and DB catalog."""
+    """Render the StudyPath BD interface with the session profile and initial catalog."""
     student_profile = _get_session_profile(request)
     form = StudentProfileForm(instance=student_profile)
     active_screen = request.session.pop('active_screen', 'home')
@@ -140,16 +403,248 @@ def home(request):
             'form': form,
             'student_profile': student_profile,
             'active_screen': active_screen,
-            'catalog_data': _build_catalog_payload(),
+            'subject_suggestions': get_subject_suggestions('', limit=80),
+            'catalog_data': _build_catalog_payload(
+                student_profile=student_profile,
+                only_with_courses=True,
+            ),
         },
     )
 
 
 @require_GET
 @never_cache
+def universities_api(request, country_slug=None):
+    """
+    Server-side paginated, searchable, strict profile-matched country university listing.
+    Excludes universities without relevant degree-level courses or matching/conditional courses.
+    """
+    student_profile = _get_session_profile(request)
+    country_param = (country_slug or request.GET.get('country') or '').strip()
+    search_q = (request.GET.get('q') or request.GET.get('search') or '').strip()
+    match_status_filter = (request.GET.get('matchStatus') or '').strip().lower()
+    subject_filter = (request.GET.get('subjectArea') or '').strip()
+    ranking_sort = (request.GET.get('rankingSort') or '').strip().lower()
+
+    try:
+        page_num = max(1, int(request.GET.get('page') or 1))
+    except ValueError:
+        page_num = 1
+    try:
+        page_size = max(1, min(50, int(request.GET.get('page_size') or request.GET.get('pageSize') or 12)))
+    except ValueError:
+        page_size = 12
+
+    target_degree = student_profile.study_level if student_profile is not None else (
+        request.GET.get('degreeLevel') or Course.DEGREE_BACHELORS
+    ).strip().lower()
+    if target_degree not in (Course.DEGREE_BACHELORS, Course.DEGREE_MASTERS):
+        target_degree = Course.DEGREE_BACHELORS
+
+    courses_qs = Course.objects.filter(
+        is_active=True,
+        is_approved=True,
+        degree_level=target_degree,
+    )
+    if subject_filter:
+        courses_qs = courses_qs.filter(
+            Q(subject_area__icontains=subject_filter) | Q(name__icontains=subject_filter)
+        )
+    courses_qs = courses_qs.prefetch_related(
+        Prefetch(
+            'academic_requirements',
+            queryset=AcademicRequirement.objects.all(),
+            to_attr='prefetched_academic_requirements',
+        )
+    ).order_by('name')
+
+    unis_qs = University.objects.filter(
+        is_active=True,
+        country__is_active=True,
+        courses__is_active=True,
+        courses__is_approved=True,
+        courses__degree_level=target_degree,
+    ).distinct()
+    if country_param:
+        unis_qs = unis_qs.filter(
+            Q(country__name__iexact=country_param) | Q(country__slug__iexact=country_param)
+        )
+    if search_q:
+        unis_qs = unis_qs.filter(
+            Q(name__icontains=search_q)
+            | Q(local_name__icontains=search_q)
+            | Q(city__icontains=search_q)
+            | Q(state_province__icontains=search_q)
+            | Q(campus_location__icontains=search_q)
+            | Q(aliases__alias_name__icontains=search_q)
+        ).distinct()
+
+    unis_qs = (
+        unis_qs.select_related('country')
+        .prefetch_related(
+            Prefetch('courses', queryset=courses_qs, to_attr='active_courses'),
+            Prefetch(
+                'scholarships',
+                queryset=Scholarship.objects.filter(is_active=True).order_by('name'),
+                to_attr='active_scholarships',
+            ),
+            Prefetch(
+                'campuses',
+                queryset=Campus.objects.order_by('-is_main', 'name'),
+                to_attr='all_campuses',
+            ),
+            'aliases',
+        )
+        .order_by('name')
+    )
+
+    ranked_items = []
+    for u in unis_qs:
+        scholarships = getattr(u, 'active_scholarships', [])
+        campuses = getattr(u, 'all_campuses', [])
+        u.all_aliases = list(u.aliases.all())
+        relevant_courses = getattr(u, 'active_courses', [])
+        if not relevant_courses:
+            continue
+
+        uni_rec = (
+            UniversityMatchingService.match_university(
+                student_profile,
+                u,
+                relevant_courses,
+                scholarships=scholarships,
+            )
+            if student_profile is not None
+            else None
+        )
+        if student_profile is not None and uni_rec and match_status_filter != 'all':
+            # Exclude universities where every relevant course has unmet requirements (0 matching/conditional/insufficient)
+            evals = uni_rec['course_evaluations'].values()
+            if not any(
+                ev['overall_status'] in (STATUS_ELIGIBLE, STATUS_POTENTIALLY_ELIGIBLE, STATUS_INSUFFICIENT_INFO)
+                for ev in evals
+            ):
+                continue
+
+        if match_status_filter and match_status_filter != 'all' and uni_rec:
+            if uni_rec['overall_status'] != match_status_filter and uni_rec.get('match_status') != match_status_filter:
+                continue
+
+        if ranking_sort == 'qs':
+            sort_key = (u.qs_ranking if u.qs_ranking is not None else 999999, u.name.lower())
+        else:
+            sort_key = uni_rec['sort_key'] if uni_rec else (0, 0, 0, 0, u.qs_ranking or 999999, u.name.lower())
+        ranked_items.append((sort_key, u, relevant_courses, scholarships, campuses, uni_rec))
+
+    ranked_items.sort(key=lambda row: row[0])
+    paginator = Paginator(ranked_items, page_size)
+    page_obj = paginator.get_page(page_num)
+
+    results = [
+        _serialize_university_dict(
+            u,
+            relevant_courses=relevant_courses,
+            scholarships=scholarships,
+            campuses=campuses,
+            uni_rec=uni_rec,
+            include_courses=False,
+        )
+        for _, u, relevant_courses, scholarships, campuses, uni_rec in page_obj.object_list
+    ]
+
+    return JsonResponse({
+        'ok': True,
+        'country': country_param,
+        'study_level': target_degree,
+        'page': page_obj.number,
+        'page_size': page_size,
+        'total_pages': paginator.num_pages,
+        'total_count': paginator.count,
+        'has_next': page_obj.has_next(),
+        'has_prev': page_obj.has_previous(),
+        'no_english_notice': NO_ENGLISH_NOTICE,
+        'results': results,
+    })
+
+
+@require_GET
+@never_cache
+def university_detail_api(request, slug):
+    """Return full details and profile-filtered courses for one University on demand."""
+    student_profile = _get_session_profile(request)
+    target_degree = student_profile.study_level if student_profile is not None else None
+    courses_qs = Course.objects.filter(is_active=True, is_approved=True)
+    if target_degree is not None:
+        courses_qs = courses_qs.filter(degree_level=target_degree)
+    courses_qs = courses_qs.prefetch_related(
+        Prefetch(
+            'academic_requirements',
+            queryset=AcademicRequirement.objects.all(),
+            to_attr='prefetched_academic_requirements',
+        )
+    ).order_by('degree_level', 'name')
+
+    uni = get_object_or_404(
+        University.objects.select_related('country').prefetch_related(
+            Prefetch('courses', queryset=courses_qs, to_attr='active_courses'),
+            Prefetch(
+                'scholarships',
+                queryset=Scholarship.objects.filter(is_active=True).order_by('name'),
+                to_attr='active_scholarships',
+            ),
+            Prefetch(
+                'campuses',
+                queryset=Campus.objects.order_by('-is_main', 'name'),
+                to_attr='all_campuses',
+            ),
+            'aliases',
+        ),
+        slug=slug,
+        is_active=True,
+        country__is_active=True,
+    )
+    scholarships = getattr(uni, 'active_scholarships', [])
+    campuses = getattr(uni, 'all_campuses', [])
+    uni.all_aliases = list(uni.aliases.all())
+    relevant_courses = getattr(uni, 'active_courses', [])
+    uni_rec = (
+        UniversityMatchingService.match_university(
+            student_profile,
+            uni,
+            relevant_courses,
+            scholarships=scholarships,
+        )
+        if student_profile is not None
+        else None
+    )
+    return JsonResponse({
+        'ok': True,
+        'university': _serialize_university_dict(
+            uni,
+            relevant_courses=relevant_courses,
+            scholarships=scholarships,
+            campuses=campuses,
+            uni_rec=uni_rec,
+            include_courses=True,
+        ),
+        'no_english_notice': NO_ENGLISH_NOTICE,
+        'admission_disclaimer': ADMISSION_DISCLAIMER,
+    })
+
+
+@require_GET
+@never_cache
 def catalog_api(request):
-    """Return active countries, universities, and courses from SQLite as JSON."""
+    """Return active countries, universities, and courses from DB as JSON (no student PII)."""
     return JsonResponse(_build_catalog_payload())
+
+
+@require_GET
+@never_cache
+def recommendations_api(request):
+    """Return session-personalized university and course eligibility recommendations."""
+    student_profile = _get_session_profile(request)
+    return JsonResponse(_build_catalog_payload(student_profile=student_profile))
 
 
 @require_GET
@@ -178,8 +673,14 @@ def save_profile(request):
             return JsonResponse({
                 'ok': True,
                 'profile': _serialize_profile(saved_profile),
+                'catalog': _build_catalog_payload(
+                    student_profile=saved_profile,
+                    persist_eligibility=True,
+                    only_with_courses=True,
+                ),
                 'redirect_screen': 'countries',
             })
+        _build_catalog_payload(student_profile=saved_profile, persist_eligibility=True, only_with_courses=True)
         request.session['active_screen'] = 'countries'
         return redirect('core:home')
 
@@ -199,7 +700,338 @@ def save_profile(request):
             'form': form,
             'student_profile': existing_profile,
             'active_screen': 'form',
-            'catalog_data': _build_catalog_payload(),
+            'subject_suggestions': get_subject_suggestions('', limit=80),
+            'catalog_data': _build_catalog_payload(
+                student_profile=existing_profile,
+                only_with_courses=True,
+            ),
         },
         status=400,
     )
+
+
+@require_http_methods(['GET', 'POST', 'PATCH'])
+@never_cache
+def api_profile(request):
+    """Unified JSON profile API supporting GET, POST, and PATCH cleanly."""
+    existing_profile = _get_session_profile(request)
+    if request.method == 'GET':
+        if existing_profile is None:
+            return JsonResponse({'has_profile': False})
+        return JsonResponse(_serialize_profile(existing_profile))
+
+    payload = request.POST
+    if not payload and request.body:
+        try:
+            body_json = json.loads(request.body.decode('utf-8'))
+            if isinstance(body_json, dict):
+                payload = body_json
+        except Exception:
+            payload = {}
+
+    if request.method == 'PATCH' and existing_profile is not None:
+        merged = {
+            'first_name': existing_profile.first_name,
+            'last_name': existing_profile.last_name,
+            'mobile': existing_profile.mobile,
+            'email': existing_profile.email,
+            'ssc_gpa': str(existing_profile.ssc_gpa),
+            'ssc_passing_year': str(existing_profile.ssc_passing_year),
+            'hsc_gpa': str(existing_profile.hsc_gpa),
+            'hsc_passing_year': str(existing_profile.hsc_passing_year),
+            'bachelor_cgpa': str(existing_profile.bachelor_cgpa or ''),
+            'bachelor_passing_year': str(existing_profile.bachelor_passing_year or ''),
+            'bachelor_subject_raw': existing_profile.bachelor_subject_raw or '',
+            'ielts_overall': str(existing_profile.ielts_overall or ''),
+            'pte_overall': str(existing_profile.pte_overall or ''),
+        }
+        merged.update({k: v for k, v in payload.items() if v is not None})
+        payload = merged
+
+    form = StudentProfileForm(payload, instance=existing_profile)
+    if form.is_valid():
+        saved_profile = form.save()
+        request.session[SESSION_PROFILE_KEY] = saved_profile.pk
+        request.session.modified = True
+        return JsonResponse({'ok': True, 'profile': _serialize_profile(saved_profile)})
+    return JsonResponse({'ok': False, 'errors': form.errors.get_json_data()}, status=400)
+
+
+@require_GET
+@never_cache
+def api_subjects_suggest(request):
+    """Return searchable normalized subject/major suggestions."""
+    query = (request.GET.get('q') or '').strip()
+    return JsonResponse({'ok': True, 'suggestions': get_subject_suggestions(query, limit=30)})
+
+
+@require_GET
+@never_cache
+def api_countries(request):
+    """Return active countries with verified university and coverage counts."""
+    rows = []
+    for c in Country.objects.filter(is_active=True).order_by('display_order', 'name'):
+        cov = CountryDiscoveryCoverage.objects.filter(country=c).first()
+        rows.append({
+            'id': c.name,
+            'slug': c.slug,
+            'label': c.short_label,
+            'flag': c.flag_emoji,
+            'flag_url': _country_flag_url(c),
+            'discovered_universities': cov.discovered_university_count if cov else 0,
+            'verified_domains': cov.verified_domain_count if cov else 0,
+            'universities_with_courses': cov.universities_with_courses_count if cov else 0,
+        })
+    return JsonResponse({'ok': True, 'countries': rows})
+
+
+@require_GET
+@never_cache
+def api_country_coverage(request, country_slug):
+    """Return measured institutional discovery and course coverage for one country."""
+    country = get_object_or_404(Country, slug=country_slug, is_active=True)
+    cov = CountryDiscoveryCoverage.objects.filter(country=country).first()
+    return JsonResponse({
+        'ok': True,
+        'country': country.name,
+        'slug': country.slug,
+        'official_institution_count': cov.authoritative_institution_count if cov else None,
+        'official_source_url': cov.authoritative_source_url if cov else '',
+        'discovered_universities': cov.discovered_university_count if cov else 0,
+        'verified_universities': cov.verified_universities_count if cov else 0,
+        'verified_domains': cov.verified_domain_count if cov else 0,
+        'universities_with_courses': cov.universities_with_courses_count if cov else 0,
+        'universities_with_requirements': cov.universities_with_requirements_count if cov else 0,
+        'courses_total': cov.courses_total_count if cov else 0,
+        'courses_with_tuition': cov.courses_with_tuition_count if cov else 0,
+        'ranked_universities': cov.ranked_university_count if cov else 0,
+        'unranked_universities': cov.unranked_university_count if cov else 0,
+        'coverage_percent': cov.coverage_percent if cov else None,
+        'last_reconciled_at': cov.last_reconciled_at.isoformat() if cov and cov.last_reconciled_at else '',
+    })
+
+
+@require_GET
+@never_cache
+def university_courses_api(request, slug):
+    """Return paginated, strict degree-level matched courses for one University."""
+    student_profile = _get_session_profile(request)
+    target_degree = student_profile.study_level if student_profile is not None else None
+    uni = get_object_or_404(University, slug=slug, is_active=True, country__is_active=True)
+    courses_qs = Course.objects.filter(university=uni, is_active=True, is_approved=True)
+    if target_degree is not None:
+        courses_qs = courses_qs.filter(degree_level=target_degree)
+    courses_qs = courses_qs.order_by('name')
+    scholarships = list(uni.scholarships.filter(is_active=True))
+
+    paginator = Paginator(courses_qs, max(1, min(50, int(request.GET.get('page_size') or 20))))
+    page_obj = paginator.get_page(request.GET.get('page') or 1)
+    course_rows = []
+    for c in page_obj.object_list:
+        course_schols = [s for s in scholarships if s.course_id in (None, c.pk)]
+        ev = (
+            UniversityMatchingService.match_course(student_profile, c, scholarships=course_schols)
+            if student_profile is not None
+            else None
+        )
+        course_rows.append(_serialize_course(c, university_scholarships=scholarships, eligibility=ev))
+
+    return JsonResponse({
+        'ok': True,
+        'university': uni.name,
+        'study_level': target_degree or 'all',
+        'page': page_obj.number,
+        'total_pages': paginator.num_pages,
+        'total_count': paginator.count,
+        'courses': course_rows,
+    })
+
+
+@require_GET
+@never_cache
+def course_detail_api(request, course_id):
+    """Return full course details, official sources, and profile eligibility assessment."""
+    student_profile = _get_session_profile(request)
+    course = get_object_or_404(
+        Course.objects.select_related('university__country').prefetch_related(
+            Prefetch(
+                'academic_requirements',
+                queryset=AcademicRequirement.objects.all(),
+                to_attr='prefetched_academic_requirements',
+            )
+        ),
+        pk=course_id,
+        is_active=True,
+        is_approved=True,
+    )
+    scholarships = list(course.university.scholarships.filter(is_active=True))
+    course_schols = [s for s in scholarships if s.course_id in (None, course.pk)]
+    ev = (
+        UniversityMatchingService.match_course(student_profile, course, scholarships=course_schols)
+        if student_profile is not None
+        else None
+    )
+    return JsonResponse({
+        'ok': True,
+        'university': course.university.name,
+        'university_slug': course.university.slug,
+        'course': _serialize_course(course, university_scholarships=scholarships, eligibility=ev),
+        'admission_disclaimer': ADMISSION_DISCLAIMER,
+    })
+
+
+@staff_member_required
+@require_GET
+@never_cache
+def api_admin_discovery_coverage(request):
+    """Staff-only discovery coverage breakdown across all target countries."""
+    rows = []
+    for cov in CountryDiscoveryCoverage.objects.select_related('country').order_by('country__display_order'):
+        rows.append({
+            'country': cov.country.name,
+            'authoritative_total': cov.authoritative_institution_count,
+            'discovered': cov.discovered_university_count,
+            'verified': cov.verified_universities_count,
+            'verified_domains': cov.verified_domain_count,
+            'undergrad_catalogues': cov.undergrad_catalogues_count,
+            'postgrad_catalogues': cov.postgrad_catalogues_count,
+            'bachelors_universities': cov.bachelors_universities_count,
+            'masters_universities': cov.masters_universities_count,
+            'both_levels_universities': cov.both_levels_universities_count,
+            'with_courses': cov.universities_with_courses_count,
+            'verified_logos': cov.verified_logos_count,
+            'qs_matched': cov.qs_matched_count,
+            'bachelors_courses': cov.bachelors_courses_count,
+            'masters_courses': cov.masters_courses_count,
+            'courses_total': cov.courses_total_count,
+            'courses_with_tuition': cov.courses_with_tuition_count,
+            'courses_with_ielts': cov.courses_with_ielts_count,
+            'courses_with_pte': cov.courses_with_pte_count,
+            'courses_with_moi': cov.courses_with_moi_count,
+            'courses_with_requirements': cov.courses_with_requirements_count,
+            'courses_with_scholarships': cov.courses_with_scholarships_count,
+            'courses_with_intake': cov.courses_with_intake_count,
+            'courses_with_sources': cov.courses_with_sources_count,
+            'pending_verification': cov.pending_verification_count,
+            'failed': cov.failed_collection_count,
+            'coverage_percent': cov.coverage_percent,
+            'last_reconciled_at': cov.last_reconciled_at.isoformat() if cov.last_reconciled_at else '',
+        })
+    total_active = Course.objects.filter(is_active=True, is_approved=True).count()
+    with_rules = AcademicRequirement.objects.values('course_id').distinct().count()
+    with_tuition = Course.objects.filter(is_active=True, is_approved=True, tuition_fee__isnull=False).count()
+    with_eng = Course.objects.filter(is_active=True, is_approved=True).filter(
+        Q(min_ielts_overall__isnull=False) | Q(min_pte_overall__isnull=False)
+    ).count()
+    quality_pct = round(((with_tuition + with_eng + with_rules) / max(1, total_active * 3)) * 100.0, 1) if total_active else 0.0
+    last_ok_run = SourceSyncRun.objects.filter(status__in=(SourceSyncRun.STATUS_SUCCESS, SourceSyncRun.STATUS_PARTIAL)).order_by('-started_at').first()
+    return JsonResponse({
+        'ok': True,
+        'total_universities': University.objects.filter(is_active=True).count(),
+        'bachelors_courses': Course.objects.filter(is_active=True, is_approved=True, degree_level=Course.DEGREE_BACHELORS).count(),
+        'masters_courses': Course.objects.filter(is_active=True, is_approved=True, degree_level=Course.DEGREE_MASTERS).count(),
+        'subject_taxonomy_count': SubjectTaxonomy.objects.filter(is_active=True).count(),
+        'courses_with_academic_rules_count': with_rules,
+        'provenance_records_count': FieldProvenance.objects.count(),
+        'pending_queue_tasks': CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_PENDING).count(),
+        'failed_crawl_jobs': CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_FAILED).count(),
+        'completed_queue_tasks': CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_COMPLETED).count(),
+        'last_successful_crawl': last_ok_run.started_at.isoformat() if last_ok_run else '',
+        'data_quality_percent': quality_pct,
+        'countries': rows,
+    })
+
+
+@staff_member_required
+@require_GET
+@never_cache
+def api_admin_sync_status(request):
+    settings_obj = SyncSettings.get_solo()
+    last_run = SourceSyncRun.objects.order_by('-started_at').first()
+    return JsonResponse({
+        'ok': True,
+        'daily_sync_enabled': settings_obj.daily_sync_enabled,
+        'default_max_pages_per_run': settings_obj.default_max_pages_per_run,
+        'last_run': {
+            'university': last_run.university.name,
+            'status': last_run.status,
+            'started_at': last_run.started_at.isoformat(),
+            'report_notes': last_run.report_notes,
+        } if last_run else None,
+        'failed_checks_count': SourceCheckLog.objects.filter(
+            outcome__in=(SourceCheckLog.OUTCOME_FAILED, SourceCheckLog.OUTCOME_BLOCKED)
+        ).count(),
+    })
+
+
+@staff_member_required
+@require_GET
+@never_cache
+def api_admin_sync_history(request):
+    runs = [
+        {
+            'id': r.pk,
+            'university': r.university.name,
+            'trigger_type': r.trigger_type,
+            'status': r.status,
+            'discovered_count': r.discovered_count,
+            'started_at': r.started_at.isoformat(),
+            'report_notes': r.report_notes,
+        }
+        for r in SourceSyncRun.objects.select_related('university').order_by('-started_at')[:30]
+    ]
+    jobs = [
+        {
+            'id': j.pk,
+            'university': j.university.name,
+            'change_detected': j.change_detected,
+            'changed_fields': j.changed_fields,
+            'status': j.processing_status,
+            'started_at': j.started_at.isoformat(),
+        }
+        for j in SynchronizationJob.objects.select_related('university').order_by('-started_at')[:30]
+    ]
+    return JsonResponse({'ok': True, 'sync_runs': runs, 'sync_jobs': jobs})
+
+
+@staff_member_required
+@require_POST
+@never_cache
+def api_admin_discovery_run(request):
+    country_slug = (request.POST.get('country') or '').strip()
+    svc = UniversityDiscoveryService()
+    countries = Country.objects.filter(is_active=True)
+    if country_slug:
+        countries = countries.filter(Q(slug__iexact=country_slug) | Q(name__iexact=country_slug))
+    jobs = [svc.discover_country(c).status for c in countries]
+    return JsonResponse({'ok': True, 'jobs_run': len(jobs), 'statuses': jobs})
+
+
+@staff_member_required
+@require_POST
+@never_cache
+def api_admin_sync_run(request):
+    target = (request.POST.get('target') or '').strip()
+    if target == 'qs':
+        return JsonResponse({'ok': True, 'qs_sync': sync_qs_rankings()})
+    uni_slug = (request.POST.get('university') or '').strip()
+    if uni_slug:
+        uni = get_object_or_404(University, slug=uni_slug, is_active=True)
+        run = run_university_discovery_sync(uni, auto_publish=True, started_by=request.user)
+        return JsonResponse({'ok': True, 'status': run.status, 'report_notes': run.report_notes})
+    return JsonResponse({'ok': True, 'message': 'Specify university=<slug> or target=qs.'})
+
+
+@staff_member_required
+@require_POST
+@never_cache
+def api_admin_university_resync(request, slug):
+    uni = get_object_or_404(University, slug=slug, is_active=True)
+    result = UniversityDataCollector.collect_for_university(uni, max_pages=15, auto_publish=True)
+    run = result.get('course_sync_run')
+    return JsonResponse({
+        'ok': True,
+        'domain_verification': result.get('domain_verification'),
+        'sync_status': run.status if run else 'skipped',
+        'report_notes': run.report_notes if run else '',
+    })

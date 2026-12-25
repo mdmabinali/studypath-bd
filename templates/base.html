@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{% block title %}StudyPath — Find your future{% endblock %}</title>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="{% static 'core/css/styles.css' %}">
+  <link rel="stylesheet" href="{% static 'core/css/styles.css' %}?v=20261228">
 </head>
 <body data-profile-url="{% url 'core:current_profile' %}">
   <div class="ambient">
@@ -37,12 +37,12 @@
       <div class="bottomstrip">
         <span>✦ StudyPath — Your future, made clearer.</span>
         <span>Designed for Bangladeshi students</span>
-        <span>UI concept • Demo data</span>
+        <span>Verified official university sources</span>
       </div>
     </main>
   </div>
 
-  <script src="{% static 'core/js/app.js' %}"></script>
+  <script src="{% static 'core/js/app.js' %}?v=20261228"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

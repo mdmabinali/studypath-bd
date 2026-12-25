@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+db.sqlite3
+db.sqlite3-journal
+staticfiles/
+.env
+.env.*
+*.log
+*.pdf
+StudyPath_BD_*.html

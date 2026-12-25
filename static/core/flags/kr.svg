@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40" role="img" aria-label="Flag of South Korea">
+  <rect width="60" height="40" fill="#FFFFFF"/>
+  <g transform="translate(30,20) rotate(-33.69)">
+    <path d="M-9.5,0 A9.5,9.5 0 0,1 9.5,0 A4.75,4.75 0 0,1 0,0 A4.75,4.75 0 0,0 -9.5,0 Z" fill="#CD2E3A"/>
+    <path d="M9.5,0 A9.5,9.5 0 0,1 -9.5,0 A4.75,4.75 0 0,1 0,0 A4.75,4.75 0 0,0 9.5,0 Z" fill="#0047A0"/>
+  </g>
+  <g fill="#000000">
+    <!-- Geon (top-left: 3 solid) -->
+    <g transform="translate(15.2,10.1) rotate(-56.31)">
+      <rect x="-5" y="-3.2" width="10" height="1.5"/>
+      <rect x="-5" y="-0.8" width="10" height="1.5"/>
+      <rect x="-5" y="1.6" width="10" height="1.5"/>
+    </g>
+    <!-- Gon (bottom-right: 3 broken) -->
+    <g transform="translate(44.8,29.9) rotate(-56.31)">
+      <rect x="-5" y="-3.2" width="4.4" height="1.5"/><rect x="0.6" y="-3.2" width="4.4" height="1.5"/>
+      <rect x="-5" y="-0.8" width="4.4" height="1.5"/><rect x="0.6" y="-0.8" width="4.4" height="1.5"/>
+      <rect x="-5" y="1.6" width="4.4" height="1.5"/><rect x="0.6" y="1.6" width="4.4" height="1.5"/>
+    </g>
+    <!-- Gam (top-right: broken, solid, broken) -->
+    <g transform="translate(44.8,10.1) rotate(56.31)">
+      <rect x="-5" y="-3.2" width="4.4" height="1.5"/><rect x="0.6" y="-3.2" width="4.4" height="1.5"/>
+      <rect x="-5" y="-0.8" width="10" height="1.5"/>
+      <rect x="-5" y="1.6" width="4.4" height="1.5"/><rect x="0.6" y="1.6" width="4.4" height="1.5"/>
+    </g>
+    <!-- Li (bottom-left: solid, broken, solid) -->
+    <g transform="translate(15.2,29.9) rotate(56.31)">
+      <rect x="-5" y="-3.2" width="10" height="1.5"/>
+      <rect x="-5" y="-0.8" width="4.4" height="1.5"/><rect x="0.6" y="-0.8" width="4.4" height="1.5"/>
+      <rect x="-5" y="1.6" width="10" height="1.5"/>
+    </g>
+  </g>
+</svg>

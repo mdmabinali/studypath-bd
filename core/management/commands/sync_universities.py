@@ -1,7 +1,9 @@
 from django.core.management.base import BaseCommand, CommandError
 
 from core.course_discovery import run_university_discovery_sync
-from core.models import SourceSyncRun, SyncSettings, University
+from core.models import Country, SourceSyncRun, SyncSettings, University
+from core.qs_rankings import sync_qs_rankings
+from core.source_adapters import reconcile_country_university_coverage
 
 
 class Command(BaseCommand):
@@ -26,6 +28,21 @@ class Command(BaseCommand):
             type=int,
             default=None,
             help='Maximum pages to check per university (defaults to SyncSettings.default_max_pages_per_run).',
+        )
+        parser.add_argument(
+            '--country',
+            type=str,
+            help='Optional country slug or name to sync active universities in that country.',
+        )
+        parser.add_argument(
+            '--sync-qs',
+            action='store_true',
+            help='Check official QS World University Rankings source politely.',
+        )
+        parser.add_argument(
+            '--reconcile-coverage',
+            action='store_true',
+            help='Update CountryDiscoveryCoverage statistics across all active countries.',
         )
         parser.add_argument(
             '--force',
@@ -61,6 +78,19 @@ class Command(BaseCommand):
             universities = list(qs)
             if not universities:
                 raise CommandError(f"Active university '{uni_arg}' was not found.")
+        elif options.get('country'):
+            country_arg = options['country'].strip()
+            universities = list(
+                University.objects.filter(is_active=True)
+                .filter(country__slug__iexact=country_arg)
+                .exclude(official_website='')
+            )
+            if not universities:
+                universities = list(
+                    University.objects.filter(is_active=True, country__name__iexact=country_arg).exclude(
+                        official_website=''
+                    )
+                )
         elif options.get('all_with_website'):
             universities = list(
                 University.objects.filter(is_active=True).exclude(official_website='')
@@ -92,3 +122,16 @@ class Command(BaseCommand):
                 self.stdout.write(self.style.WARNING(msg))
             else:
                 self.stdout.write(self.style.ERROR(msg))
+
+        if options.get('sync_qs'):
+            qs_report = sync_qs_rankings()
+            self.stdout.write(f"[QS Rankings: {qs_report['status']}] {qs_report['message']}")
+
+        if options.get('reconcile_coverage'):
+            for country in Country.objects.filter(is_active=True):
+                cov = reconcile_country_university_coverage(country)
+                self.stdout.write(
+                    f'[Coverage] {country.name}: discovered={cov.discovered_university_count}, '
+                    f'ranked={cov.ranked_university_count}, unranked={cov.unranked_university_count}, '
+                    f'incomplete={cov.incomplete_record_count}'
+                )
