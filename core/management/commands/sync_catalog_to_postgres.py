@@ -1,11 +1,14 @@
-"""Non-destructive idempotent catalog sync from local SQLite snapshot to remote Production Postgres."""
+"""Non-destructive idempotent bulk catalog sync from local SQLite snapshot to Production Postgres."""
 
+import json
 import sqlite3
 from pathlib import Path
 
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
-from django.db import connection, transaction
+from django.db import connection, models, transaction
+from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_datetime
 
 from core.models import (
     AcademicRequirement,
@@ -13,22 +16,38 @@ from core.models import (
     Country,
     CountryDiscoveryCoverage,
     Course,
-    CourseIntake,
-    EnglishRequirement,
     FieldProvenance,
-    MoiPolicy,
     Scholarship,
     SubjectTaxonomy,
-    TuitionFee,
     University,
     UniversityAlias,
     UniversityRanking,
 )
 
 
+def _coerce_row_value(field, val):
+    if val is None:
+        return None
+    if isinstance(field, models.BooleanField):
+        return bool(val)
+    if isinstance(field, models.DateTimeField) and isinstance(val, str):
+        dt = parse_datetime(val.replace(' ', 'T'))
+        if dt is not None and timezone.is_naive(dt):
+            dt = timezone.make_aware(dt, timezone.get_current_timezone())
+        return dt
+    if isinstance(field, models.DateField) and not isinstance(field, models.DateTimeField) and isinstance(val, str):
+        return parse_date(val[:10])
+    if isinstance(field, models.JSONField) and isinstance(val, str):
+        try:
+            return json.loads(val or '[]')
+        except Exception:
+            return []
+    return val
+
+
 class Command(BaseCommand):
     help = (
-        'Safely upsert verified catalog tables from local db.sqlite3 into the configured '
+        'Safely bulk-upsert verified catalog tables from local db.sqlite3 into the configured '
         'default PostgreSQL database without modifying student profiles or auth users.'
     )
 
@@ -56,7 +75,7 @@ class Command(BaseCommand):
         def fetch_rows(table):
             return [dict(r) for r in src.execute(f'SELECT * FROM {table}').fetchall()]
 
-        self.stdout.write(f'Syncing verified catalog from {sqlite_path} -> PostgreSQL ({connection.settings_dict.get("NAME")})...')
+        self.stdout.write(f'Bulk-syncing catalog {sqlite_path} -> PostgreSQL ({connection.settings_dict.get("NAME")})...')
 
         with transaction.atomic():
             # 1. Countries
@@ -77,108 +96,139 @@ class Command(BaseCommand):
             # 2. SubjectTaxonomy
             from core.services.subject_taxonomy import ensure_subject_taxonomy
             ensure_subject_taxonomy()
-            tax_slug_map = {t.slug: t for t in SubjectTaxonomy.objects.all()}
 
-            # 3. Universities
-            uni_id_map = {}
-            uni_cols = {
-                f.name for f in University._meta.fields
+            # 3. Universities (bulk_create / bulk_update)
+            uni_fields = [
+                f for f in University._meta.fields
                 if f.name not in ('id', 'country', 'created_at', 'updated_at')
-            }
+            ]
+            existing_unis = {u.slug: u for u in University.objects.all()}
+            uni_id_map = {}
+            u_create, u_create_src, u_update = [], [], []
             for r in fetch_rows('core_university'):
                 c_obj = country_id_map.get(r['country_id'])
                 if not c_obj:
                     continue
-                defaults = {'country': c_obj}
-                for col in uni_cols:
-                    if col in r and r[col] is not None:
-                        defaults[col] = r[col]
-                obj, _ = University.objects.update_or_create(
-                    slug=r['slug'],
-                    defaults=defaults,
+                vals = {'country': c_obj}
+                for f in uni_fields:
+                    if f.name in r:
+                        vals[f.name] = _coerce_row_value(f, r[f.name])
+                ex = existing_unis.get(r['slug'])
+                if ex is None:
+                    u_create.append(University(**vals))
+                    u_create_src.append(r['id'])
+                else:
+                    for k, v in vals.items():
+                        setattr(ex, k, v)
+                    u_update.append(ex)
+                    uni_id_map[r['id']] = ex
+            if u_create:
+                created_u = University.objects.bulk_create(u_create, batch_size=250)
+                for sid, obj in zip(u_create_src, created_u):
+                    uni_id_map[sid] = obj
+            if u_update:
+                University.objects.bulk_update(
+                    u_update,
+                    ['country'] + [f.name for f in uni_fields],
+                    batch_size=250,
                 )
-                uni_id_map[r['id']] = obj
-            self.stdout.write(f'  Synced {len(uni_id_map)} universities.')
+            self.stdout.write(f'  Synced {len(uni_id_map)} universities ({len(u_create)} created, {len(u_update)} updated).')
 
             # 4. CountryDiscoveryCoverage
-            cov_cols = {
-                f.name for f in CountryDiscoveryCoverage._meta.fields
+            cov_fields = [
+                f for f in CountryDiscoveryCoverage._meta.fields
                 if f.name not in ('id', 'country')
-            }
+            ]
             for r in fetch_rows('core_countrydiscoverycoverage'):
                 c_obj = country_id_map.get(r['country_id'])
                 if not c_obj:
                     continue
-                defaults = {col: r[col] for col in cov_cols if col in r and r[col] is not None}
+                defaults = {f.name: _coerce_row_value(f, r[f.name]) for f in cov_fields if f.name in r and r[f.name] is not None}
                 CountryDiscoveryCoverage.objects.update_or_create(country=c_obj, defaults=defaults)
 
-            # 5. University Aliases, Campuses, Rankings
+            # 5. UniversityAlias, Campus, UniversityRanking (bulk)
+            existing_aliases = {(a.university_id, a.normalized_alias) for a in UniversityAlias.objects.all()}
+            al_create = []
             for r in fetch_rows('core_universityalias'):
                 u_obj = uni_id_map.get(r['university_id'])
-                if not u_obj:
-                    continue
-                UniversityAlias.objects.get_or_create(
-                    university=u_obj,
-                    normalized_alias=r['normalized_alias'],
-                    defaults={
-                        'alias_name': r['alias_name'],
-                        'source_name': r.get('source_name', ''),
-                    },
-                )
+                if u_obj and (u_obj.pk, r['normalized_alias']) not in existing_aliases:
+                    existing_aliases.add((u_obj.pk, r['normalized_alias']))
+                    al_create.append(
+                        UniversityAlias(
+                            university=u_obj,
+                            alias_name=r['alias_name'],
+                            normalized_alias=r['normalized_alias'],
+                        )
+                    )
+            if al_create:
+                UniversityAlias.objects.bulk_create(al_create, batch_size=250)
+
+            existing_campuses = {(c.university_id, c.name) for c in Campus.objects.all()}
+            camp_create = []
             for r in fetch_rows('core_campus'):
                 u_obj = uni_id_map.get(r['university_id'])
-                if not u_obj:
-                    continue
-                Campus.objects.update_or_create(
-                    university=u_obj,
-                    name=r['name'],
-                    defaults={
-                        'city': r.get('city', ''),
-                        'state_province': r.get('state_province', ''),
-                        'country_name': r.get('country_name', ''),
-                        'address': r.get('address', ''),
-                        'is_main': bool(r.get('is_main')),
-                    },
-                )
+                if u_obj and (u_obj.pk, r['name']) not in existing_campuses:
+                    existing_campuses.add((u_obj.pk, r['name']))
+                    camp_create.append(
+                        Campus(
+                            university=u_obj,
+                            name=r['name'],
+                            city=r.get('city', ''),
+                            state_province=r.get('state_province', ''),
+                            country_name=r.get('country_name', ''),
+                            address=r.get('address', ''),
+                            official_source_url=r.get('official_source_url', ''),
+                            verification_status=r.get('verification_status', 'VERIFIED'),
+                            is_main=bool(r.get('is_main')),
+                        )
+                    )
+            if camp_create:
+                Campus.objects.bulk_create(camp_create, batch_size=250)
+
+            existing_ranks = {(rk.university_id, rk.ranking_provider, rk.ranking_edition): rk for rk in UniversityRanking.objects.all()}
+            rk_create = []
             for r in fetch_rows('core_universityranking'):
                 u_obj = uni_id_map.get(r['university_id'])
                 if not u_obj:
                     continue
-                UniversityRanking.objects.update_or_create(
-                    university=u_obj,
-                    ranking_provider=r['ranking_provider'],
-                    ranking_edition=r['ranking_edition'],
-                    defaults={
-                        'world_rank': r['world_rank'],
-                        'rank_display_value': r.get('rank_display_value', ''),
-                        'ranking_status': r.get('ranking_status', ''),
-                        'official_ranking_url': r.get('official_ranking_url', ''),
-                    },
-                )
+                key = (u_obj.pk, r['ranking_provider'], r['ranking_edition'])
+                if key not in existing_ranks:
+                    rk_create.append(
+                        UniversityRanking(
+                            university=u_obj,
+                            ranking_provider=r['ranking_provider'],
+                            ranking_type=r.get('ranking_type', 'world'),
+                            ranking_edition=r['ranking_edition'],
+                            world_rank=r['world_rank'],
+                            rank_display_value=r.get('rank_display_value', ''),
+                            official_ranking_url=r.get('official_ranking_url', ''),
+                            ranking_status=r.get('ranking_status', ''),
+                        )
+                    )
+            if rk_create:
+                UniversityRanking.objects.bulk_create(rk_create, batch_size=250)
 
-            # 6. Courses (preserving StudentProfile and custom remote rows)
-            course_id_map = {}
-            course_cols = {
-                f.name for f in Course._meta.fields
+            # 6. Courses (bulk)
+            course_fields = [
+                f for f in Course._meta.fields
                 if f.name not in ('id', 'university', 'faculty', 'requirement_template', 'created_at', 'updated_at')
-            }
+            ]
             existing_courses = {}
             for c_existing in Course.objects.all():
-                key_code = (c_existing.university_id, c_existing.degree_level, c_existing.program_code.lower()) if c_existing.program_code else None
-                key_name = (c_existing.university_id, c_existing.degree_level, c_existing.name.lower())
-                if key_code:
-                    existing_courses[('code', key_code)] = c_existing
-                existing_courses[('name', key_name)] = c_existing
+                if c_existing.program_code:
+                    existing_courses[('code', (c_existing.university_id, c_existing.degree_level, c_existing.program_code.lower()))] = c_existing
+                existing_courses[('name', (c_existing.university_id, c_existing.degree_level, c_existing.name.lower()))] = c_existing
 
-            to_create = []
-            create_src_ids = []
-            to_update = []
+            course_id_map = {}
+            to_create, create_src_ids, to_update = [], [], []
             for r in fetch_rows('core_course'):
                 u_obj = uni_id_map.get(r['university_id'])
                 if not u_obj:
                     continue
-                vals = {col: r[col] for col in course_cols if col in r}
-                vals['university'] = u_obj
+                vals = {'university': u_obj}
+                for f in course_fields:
+                    if f.name in r:
+                        vals[f.name] = _coerce_row_value(f, r[f.name])
                 code_val = (r.get('program_code') or '').strip()
                 match = (
                     existing_courses.get(('code', (u_obj.pk, r['degree_level'], code_val.lower())))
@@ -186,8 +236,7 @@ class Command(BaseCommand):
                     else existing_courses.get(('name', (u_obj.pk, r['degree_level'], r['name'].lower())))
                 )
                 if match is None:
-                    c_new = Course(**vals)
-                    to_create.append(c_new)
+                    to_create.append(Course(**vals))
                     create_src_ids.append(r['id'])
                 else:
                     for col, v in vals.items():
@@ -201,57 +250,55 @@ class Command(BaseCommand):
                 for src_cid, obj in zip(create_src_ids, created_objs):
                     course_id_map[src_cid] = obj
             if to_update:
-                update_fields = [c for c in course_cols if c != 'university']
-                Course.objects.bulk_update(to_update, update_fields, batch_size=250)
+                Course.objects.bulk_update(to_update, [f.name for f in course_fields], batch_size=250)
             self.stdout.write(f'  Synced courses: {len(to_create)} created, {len(to_update)} updated.')
 
-            # 7. Scholarships
+            # 7. Scholarships (bulk)
+            existing_schols = {(s.university_id, s.course_id, s.name) for s in Scholarship.objects.all()}
+            sc_create = []
             for r in fetch_rows('core_scholarship'):
                 u_obj = uni_id_map.get(r['university_id'])
                 if not u_obj:
                     continue
                 c_obj = course_id_map.get(r.get('course_id')) if r.get('course_id') else None
-                Scholarship.objects.update_or_create(
-                    university=u_obj,
-                    course=c_obj,
-                    name=r['name'],
-                    defaults={
-                        'amount_or_percentage': r.get('amount_or_percentage', ''),
-                        'eligibility_criteria': r.get('eligibility_criteria', ''),
-                        'min_gpa_cgpa': r.get('min_gpa_cgpa'),
-                        'grading_scale': r.get('grading_scale', ''),
-                        'deadline': r.get('deadline', ''),
-                        'benefits': r.get('benefits', ''),
-                        'official_website': r.get('official_website', ''),
-                        'verification_status': r.get('verification_status', 'VERIFIED'),
-                        'is_active': bool(r.get('is_active', True)),
-                    },
-                )
+                cid = c_obj.pk if c_obj else None
+                if (u_obj.pk, cid, r['name']) not in existing_schols:
+                    existing_schols.add((u_obj.pk, cid, r['name']))
+                    sc_create.append(
+                        Scholarship(
+                            university=u_obj,
+                            course=c_obj,
+                            name=r['name'],
+                            amount_or_percentage=r.get('amount_or_percentage', ''),
+                            eligibility_criteria=r.get('eligibility_criteria', ''),
+                            min_gpa_cgpa=r.get('min_gpa_cgpa'),
+                            grading_scale=r.get('grading_scale', ''),
+                            deadline=r.get('deadline', ''),
+                            benefits=r.get('benefits', ''),
+                            official_website=r.get('official_website', ''),
+                            verification_status=r.get('verification_status', 'VERIFIED'),
+                            is_active=bool(r.get('is_active', True)),
+                        )
+                    )
+            if sc_create:
+                Scholarship.objects.bulk_create(sc_create, batch_size=250)
 
-            # 8. AcademicRequirement, EnglishRequirement, TuitionFee, CourseIntake, FieldProvenance (bulk sync for enriched courses)
-            import json
-            acad_existing = {
-                (a.course_id, a.applicant_country): a
-                for a in AcademicRequirement.objects.all()
-            }
+            # 8. AcademicRequirement & FieldProvenance (bulk)
+            acad_existing = {(a.course_id, a.applicant_country): a for a in AcademicRequirement.objects.all()}
             acad_create, acad_update = [], []
             for r in fetch_rows('core_academicrequirement'):
                 c_obj = course_id_map.get(r['course_id'])
                 if not c_obj:
                     continue
-                acc_disc = r.get('accepted_disciplines')
-                rel_disc = r.get('related_disciplines')
-                if isinstance(acc_disc, str):
-                    acc_disc = json.loads(acc_disc or '[]')
-                if isinstance(rel_disc, str):
-                    rel_disc = json.loads(rel_disc or '[]')
+                acc_disc = _coerce_row_value(AcademicRequirement._meta.get_field('accepted_disciplines'), r.get('accepted_disciplines')) or []
+                rel_disc = _coerce_row_value(AcademicRequirement._meta.get_field('related_disciplines'), r.get('related_disciplines')) or []
                 fields = {
                     'qualification_level': r.get('qualification_level', ''),
                     'required_qualification': r.get('required_qualification', ''),
                     'required_degree_subject': r.get('required_degree_subject', ''),
                     'accepted_subjects': r.get('accepted_subjects', ''),
-                    'accepted_disciplines': acc_disc or [],
-                    'related_disciplines': rel_disc or [],
+                    'accepted_disciplines': acc_disc,
+                    'related_disciplines': rel_disc,
                     'required_modules': r.get('required_modules', ''),
                     'minimum_gpa': r.get('minimum_gpa'),
                     'maximum_gpa_scale': r.get('maximum_gpa_scale'),
@@ -291,17 +338,14 @@ class Command(BaseCommand):
                     batch_size=250,
                 )
 
-            # Sync FieldProvenance
-            prov_existing = {
-                (p.course_id, p.field_name): p
-                for p in FieldProvenance.objects.all()
-            }
+            prov_existing = {(p.course_id, p.field_name) for p in FieldProvenance.objects.all()}
             prov_create = []
             for r in fetch_rows('core_fieldprovenance'):
                 c_obj = course_id_map.get(r.get('course_id')) if r.get('course_id') else None
                 u_obj = uni_id_map.get(r.get('university_id')) if r.get('university_id') else None
                 cid = c_obj.pk if c_obj else None
                 if (cid, r['field_name']) not in prov_existing:
+                    prov_existing.add((cid, r['field_name']))
                     prov_create.append(
                         FieldProvenance(
                             course=c_obj,
