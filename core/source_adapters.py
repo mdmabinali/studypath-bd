@@ -135,12 +135,77 @@ class CountryPortalAdapter(BaseSourceAdapter):
     label = 'Official Government / Country Education Directory Adapter'
 
 
+class SouthKoreaUniversityAdapter(BaseSourceAdapter):
+    """Bilingual English/Korean adapter respecting Korean- vs English-taught tracks and semester KRW tuition."""
+
+    adapter_key = 'kr_university'
+    label = 'South Korea Official University & Study in Korea Adapter'
+
+    def parse_program_response(self, fetch_result):
+        extracted, skip_reason, warnings = super().parse_program_response(fetch_result)
+        body = fetch_result.body or ''
+        if extracted is None:
+            return None, skip_reason, warnings
+
+        # Preserve authentic Korean vs English medium distinction without guessing
+        has_explicit_english_track = bool(
+            re.search(
+                r'\b(?:english[\s-]taught|100%\s*english|english\s+track|medium\s+of\s+instruction\s*:\s*english|taught\s+entirely\s+in\s+english)\b|영어트랙|영어강의\s*100%',
+                body,
+                re.I,
+            )
+        )
+        has_korean_track = bool(re.search(r'TOPIK|한국어트랙|국문|한국어\s*강의', body, re.I))
+        if has_explicit_english_track and not has_korean_track:
+            extracted['teaching_language'] = 'English'
+        elif has_korean_track and not has_explicit_english_track:
+            extracted['teaching_language'] = 'Korean'
+        elif has_korean_track and has_explicit_english_track:
+            extracted['teaching_language'] = 'English / Korean (Track-dependent)'
+
+        # Extract per-semester KRW tuition without assuming annual
+        if extracted.get('tuition_fee') is None:
+            m_krw = re.search(
+                r'(?:tuition|등록금|수업료)[^\n]{0,60}?([1-9][0-9,]{5,8})\s*(?:KRW|원|₩)',
+                body,
+                re.I,
+            )
+            if m_krw:
+                try:
+                    amt = Decimal(m_krw.group(1).replace(',', ''))
+                    if Decimal('500000') <= amt <= Decimal('40000000'):
+                        extracted['tuition_fee'] = amt.quantize(Decimal('0.01'))
+                        extracted['currency'] = 'KRW'
+                        extracted['tuition_fee_period'] = 'per semester'
+                except InvalidOperation:
+                    pass
+
+        m_topik = re.search(r'TOPIK\s*(?:Level|급)?\s*([1-6])', body, re.I)
+        if m_topik:
+            topik_note = f'TOPIK Level {m_topik.group(1)}'
+            prev_add = extracted.get('additional_requirements') or ''
+            if topik_note not in prev_add:
+                extracted['additional_requirements'] = f'{prev_add}; {topik_note}'.strip('; ')
+
+        if not extracted.get('intake') and re.search(r'spring|march|fall|september|봄학기|가을학기|3월|9월', body, re.I):
+            intakes = []
+            if re.search(r'spring|march|봄학기|3월', body, re.I):
+                intakes.append('Spring (March)')
+            if re.search(r'fall|autumn|september|가을학기|9월', body, re.I):
+                intakes.append('Fall (September)')
+            if intakes:
+                extracted['intake'] = ' / '.join(intakes)
+
+        return extracted, skip_reason, warnings
+
+
 SOURCE_ADAPTERS = {
     BaseSourceAdapter.adapter_key: BaseSourceAdapter(),
     StructuredFeedAdapter.adapter_key: StructuredFeedAdapter(),
     AustralianCricosAdapter.adapter_key: AustralianCricosAdapter(),
     UkUcasAdapter.adapter_key: UkUcasAdapter(),
     CountryPortalAdapter.adapter_key: CountryPortalAdapter(),
+    SouthKoreaUniversityAdapter.adapter_key: SouthKoreaUniversityAdapter(),
 }
 
 
@@ -232,25 +297,41 @@ def extract_university_metadata_from_html(html_text, base_url):
                     metadata['logo_url'] = abs_logo
                     break
 
-    # Safe same-domain header/meta logo fallback (skip favicons & banners unless clearly logo/crest/brand)
+    # Safe logo detection from any official image/header/SVG or verified CDN link in page
     if 'logo_url' not in metadata and html_text:
         for img_match in re.finditer(
-            r'<img\b([^>]{0,400})>',
+            r'<img\b([^>]{0,500})>',
             html_text,
             re.I,
         ):
             attrs = img_match.group(1)
-            src_m = re.search(r'\bsrc=["\']([^"\']+)["\']', attrs, re.I)
+            src_m = re.search(r'\b(?:src|data-src)=["\']([^"\']+)["\']', attrs, re.I)
             if not src_m:
                 continue
             src = src_m.group(1).strip()
+            if src.lower().startswith('data:'):
+                continue
             alt_m = re.search(r'\balt=["\']([^"\']*)["\']', attrs, re.I)
             cls_m = re.search(r'\bclass=["\']([^"\']*)["\']', attrs, re.I)
-            hint = f"{src} {(alt_m.group(1) if alt_m else '')} {(cls_m.group(1) if cls_m else '')}".lower()
-            if any(k in hint for k in ('logo', 'crest', 'wordmark', 'brand-mark', 'navbar-brand')):
+            id_m = re.search(r'\bid=["\']([^"\']*)["\']', attrs, re.I)
+            hint = f"{src} {(alt_m.group(1) if alt_m else '')} {(cls_m.group(1) if cls_m else '')} {(id_m.group(1) if id_m else '')}".lower()
+            if any(k in hint for k in ('logo', 'crest', 'wordmark', 'brand-mark', 'navbar-brand', 'emblem', 'header-brand', 'site-logo')):
                 abs_logo = _normalize_url(urljoin(base_url, src))
                 if abs_logo and _same_official_domain(abs_logo, base_url):
                     metadata['logo_url'] = abs_logo
+                    break
+
+    if 'logo_url' not in metadata and html_text:
+        for meta_pat in (
+            r'<meta[^>]+property=["\']og:logo["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<link[^>]+rel=["\']apple-touch-icon(?:-precomposed)?["\'][^>]+href=["\']([^"\']+)["\']',
+            r'<meta[^>]+name=["\']msapplication-TileImage["\'][^>]+content=["\']([^"\']+)["\']',
+        ):
+            mm = re.search(meta_pat, html_text, re.I)
+            if mm:
+                cand_logo = _normalize_url(urljoin(base_url, mm.group(1).strip()))
+                if cand_logo and _same_official_domain(cand_logo, base_url):
+                    metadata['logo_url'] = cand_logo
                     break
 
     return metadata
@@ -604,6 +685,14 @@ def generate_full_database_quality_audit():
             university__country=c, status=CourseSyncDraft.STATUS_PENDING
         ).count() + Course.objects.filter(university__country=c, is_active=True, is_approved=False).count()
 
+        filled_slots = (
+            max(0, total_c - missing_tuition)
+            + max(0, total_c - missing_eng)
+            + max(0, total_c - missing_academic)
+            + max(0, total_c - missing_sources)
+        )
+        completion_pct = round((filled_slots / (total_c * 4)) * 100.0, 1) if total_c else 0.0
+
         report.append({
             'country': c.name,
             'authoritative_scope': cov.authoritative_institution_count if cov else None,
@@ -626,5 +715,6 @@ def generate_full_database_quality_audit():
             'duplicate_records_merged': duplicates_merged,
             'outdated_records': outdated,
             'pending_verification_records': pending_verif,
+            'completion_percent': completion_pct,
         })
     return report

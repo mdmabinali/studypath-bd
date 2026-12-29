@@ -23,10 +23,12 @@ from .csv_import import (
     CSV_TEMPLATE_COLUMNS,
     REQUIREMENT_TEMPLATE_FIELDS,
     build_csv_template_bytes,
+    build_missing_courses_xlsx_bytes,
     decode_uploaded_csv,
     execute_csv_import,
     validate_csv_import,
 )
+from .source_adapters import generate_full_database_quality_audit
 from .forms import ApplyRequirementTemplateForm, CourseCSVImportForm
 from .models import (
     AcademicRequirement,
@@ -556,6 +558,16 @@ class CourseAdmin(admin.ModelAdmin):
         urls = super().get_urls()
         custom_urls = [
             path(
+                'data-quality/',
+                self.admin_site.admin_view(self.data_quality_dashboard_view),
+                name='core_course_data_quality',
+            ),
+            path(
+                'export-missing-xlsx/',
+                self.admin_site.admin_view(self.export_missing_xlsx_view),
+                name='core_course_export_missing_xlsx',
+            ),
+            path(
                 'csv-template/',
                 self.admin_site.admin_view(self.download_csv_template_view),
                 name='core_course_csv_template',
@@ -567,6 +579,101 @@ class CourseAdmin(admin.ModelAdmin):
             ),
         ]
         return custom_urls + urls
+
+    def data_quality_dashboard_view(self, request):
+        if not self.has_view_or_change_permission(request):
+            raise PermissionDenied
+
+        from django.db.models import Q
+
+        if request.method == 'POST':
+            if not self.has_change_permission(request):
+                raise PermissionDenied
+            action_type = request.POST.get('action_type', '')
+            if action_type == 'retry_failed':
+                requeued = CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_FAILED).update(
+                    status=CrawlQueueTask.STATUS_PENDING,
+                    next_retry_at=timezone.now(),
+                    last_error='',
+                )
+                self.message_user(
+                    request,
+                    f'Re-queued {requeued} failed crawl task(s) cleanly.',
+                    level=messages.SUCCESS,
+                )
+                return redirect('admin:core_course_data_quality')
+            if action_type == 'scan_university':
+                uni_id = request.POST.get('university_id', '')
+                uni = University.objects.filter(pk=uni_id, is_active=True).first()
+                if not uni:
+                    self.message_user(request, 'Please select a valid active university.', level=messages.ERROR)
+                    return redirect('admin:core_course_data_quality')
+                sync_run = run_university_discovery_sync(uni, trigger_type=SourceSyncRun.TRIGGER_MANUAL, max_pages=15)
+                self.message_user(
+                    request,
+                    f'{uni.name}: {sync_run.get_status_display()} — {sync_run.report_notes}',
+                    level=messages.SUCCESS if sync_run.status == SourceSyncRun.STATUS_SUCCESS else messages.WARNING,
+                )
+                return redirect('admin:core_course_data_quality')
+
+        country_rows = generate_full_database_quality_audit()
+        active_courses = Course.objects.filter(is_active=True, is_approved=True, is_duplicate_merged=False)
+        last_run = SourceSyncRun.objects.order_by('-started_at').first()
+        summary = {
+            'total_universities': sum(r['active_universities'] for r in country_rows),
+            'verified_universities': sum(r['total_recognized'] for r in country_rows),
+            'unis_without_courses': sum(r['universities_without_courses'] for r in country_rows),
+            'missing_logos': sum(r['missing_logos'] for r in country_rows),
+            'total_courses': active_courses.count(),
+            'missing_tuition': sum(r['missing_tuition'] for r in country_rows),
+            'missing_scholarships_unis': sum(r['missing_scholarships_unis'] for r in country_rows),
+            'missing_ielts': active_courses.filter(min_ielts_overall__isnull=True).count(),
+            'missing_pte': active_courses.filter(min_pte_overall__isnull=True).count(),
+            'missing_bangladesh': sum(r['missing_bangladesh_requirements'] for r in country_rows),
+            'missing_intakes': sum(r['missing_intakes'] for r in country_rows),
+            'missing_sources': sum(r['missing_source_urls'] for r in country_rows),
+            'pending_drafts': CourseSyncDraft.objects.filter(status=CourseSyncDraft.STATUS_PENDING).count(),
+            'outdated_records': sum(r['outdated_records'] for r in country_rows),
+            'failed_tasks': CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_FAILED).count(),
+            'duplicate_records': sum(r['duplicate_records_merged'] for r in country_rows),
+            'last_sync': last_run.started_at if last_run else None,
+            'daily_sync_enabled': SyncSettings.get_solo().daily_sync_enabled,
+        }
+        return TemplateResponse(
+            request,
+            'admin/core/data_quality_dashboard.html',
+            {
+                **self.admin_site.each_context(request),
+                'title': 'Data Quality Dashboard',
+                'opts': self.model._meta,
+                'summary': summary,
+                'country_rows': country_rows,
+                'universities_for_scan': University.objects.filter(is_active=True).exclude(official_website='').select_related('country').order_by('country__name', 'name'),
+            },
+        )
+
+    def export_missing_xlsx_view(self, request):
+        if not self.has_view_or_change_permission(request):
+            raise PermissionDenied
+        from django.db.models import Q
+
+        incomplete_qs = Course.objects.filter(
+            is_active=True,
+            is_approved=True,
+            is_duplicate_merged=False,
+        ).filter(
+            Q(tuition_fee__isnull=True)
+            | Q(min_ielts_overall__isnull=True)
+            | Q(academic_background_requirements='')
+            | Q(intake='')
+        ).order_by('university__country__name', 'university__name', 'name')
+        xlsx_bytes = build_missing_courses_xlsx_bytes(incomplete_qs, limit=500)
+        resp = HttpResponse(
+            xlsx_bytes,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        resp['Content-Disposition'] = 'attachment; filename="studypath_missing_courses_data.xlsx"'
+        return resp
 
     @admin.display(description='Copy')
     def duplicate_link(self, obj):

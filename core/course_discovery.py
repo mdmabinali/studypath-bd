@@ -558,8 +558,35 @@ def default_http_fetcher(url, timeout=8, allowed_domain_url=None, _tried_www_fal
                 if 'application/pdf' in content_type.lower() or fetch_url.lower().endswith('.pdf'):
                     text = extract_text_from_pdf_bytes(raw)
                 else:
-                    charset = resp.headers.get_content_charset() or 'utf-8'
+                    charset = resp.headers.get_content_charset() or ''
+                    if not charset:
+                        head_sniff = raw[:2048].decode('ascii', errors='ignore').lower()
+                        if 'euc-kr' in head_sniff or 'ks_c_5601' in head_sniff:
+                            charset = 'cp949'
+                        else:
+                            charset = 'utf-8'
                     text = raw.decode(charset, errors='replace')
+                    # Follow HTML <meta refresh> or thin intro JS redirects within safe domain scope
+                    final_page_url = resp.geturl() or fetch_url
+                    if len(text) < 6000 and '<html' in text.lower():
+                        m_meta = re.search(
+                            r'<meta[^>]+http-equiv=["\']refresh["\'][^>]+content=["\'][^"\']*url\s*=\s*([^"\';>\s]+)',
+                            text,
+                            re.I,
+                        )
+                        m_js = None if m_meta else re.search(
+                            r'(?:window\.location(?:\.href)?\s*=\s*|location\.replace\s*\(\s*)["\']([^"\']+)["\']',
+                            text,
+                            re.I,
+                        )
+                        redir_target = (m_meta.group(1) if m_meta else (m_js.group(1) if m_js else '')).strip()
+                        if redir_target and not redir_target.lower().startswith(('javascript:', '#', 'mailto:')):
+                            next_u = urljoin(final_page_url, redir_target)
+                            if _same_domain(next_u, fetch_url) and next_u not in seen_hops:
+                                if next_u.lower().startswith('http://'):
+                                    next_u = 'https://' + next_u[7:]
+                                current_url = next_u
+                                continue
                 return FetchResult(
                     url=resp.geturl() or fetch_url,
                     status=getattr(resp, 'status', 200),
@@ -1649,13 +1676,15 @@ def discover_catalogue_url(university, fetcher, robot_parser):
         lower = abs_url.lower()
         if any(skip in lower for skip in SKIP_URL_SUBSTRINGS) or _is_noisy_catalogue_url(lower):
             continue
+        if any(trap in lower for trap in ('overseas-dispatch', 'outbound', 'exchange-program', 'incoming-exchange', 'visiting-student')):
+            continue
         txt_low = (link.get('text') or '').lower()
 
         score = 0
         sub_host = (urlparse(abs_url).hostname or '').lower()
-        if sub_host.startswith(('study.', 'courses.', 'future.', 'program', 'admissions.')):
+        if sub_host.startswith(('study.', 'courses.', 'future.', 'program', 'admissions.', 'admission.', 'oia.', 'en.', 'eng.')):
             score += 12
-        if any(p in lower for p in ('/study/courses', '/course-finder', '/find-a-course', '/study-options/programs', '/academics/undergraduate-programs', '/academics/graduate-programs', '/study/masters/courses/list', '/study/undergraduate/courses')):
+        if any(p in lower for p in ('/study/courses', '/course-finder', '/find-a-course', '/study-options/programs', '/academics/undergraduate-programs', '/academics/graduate-programs', '/study/masters/courses/list', '/study/undergraduate/courses', '/en/', '/eng/', '/english/')):
             score += 14
         elif lower.endswith('/courses') or lower.endswith('/programs') or lower.endswith('/programmes') or lower.endswith('/degrees'):
             score += 12
@@ -1663,7 +1692,7 @@ def discover_catalogue_url(university, fetcher, robot_parser):
             score += 5
         if link.get('in_nav'):
             score += 4
-        if any(w in txt_low for w in ('courses', 'programs', 'programmes', 'degrees', 'find a course', 'course search', 'study options')):
+        if any(w in txt_low for w in ('courses', 'programs', 'programmes', 'degrees', 'find a course', 'course search', 'study options', 'academics', 'departments', 'english', 'international admission')):
             score += 4
         elif 'course' in txt_low or 'program' in txt_low:
             score += 2
@@ -1699,12 +1728,13 @@ def discover_catalogue_url(university, fetcher, robot_parser):
 
 
 def _enrich_university_linked_policies(university, fetcher, robot_parser, visited):
-    """Fetch verified university-level English/Bangladesh/MOI/Scholarship URLs once to store institutional policy evidence."""
+    """Fetch verified university-level English/Bangladesh/Tuition/Scholarship pages & PDFs once to store institutional policy evidence."""
     from .models import Scholarship
 
     candidates = [
         ('english', getattr(university, 'english_page_url', '')),
         ('bangladesh', getattr(university, 'bangladesh_requirements_url', '')),
+        ('tuition', getattr(university, 'tuition_page_url', '')),
         ('scholarship', getattr(university, 'scholarship_page_url', '')),
     ]
     now = timezone.now()
@@ -1718,16 +1748,39 @@ def _enrich_university_linked_policies(university, fetcher, robot_parser, visite
         res = fetch_with_retry(fetcher, norm, max_retries=1, backoff_seconds=0.0)
         if res.status != 200 or not res.body or _is_blocked_or_captcha(res):
             continue
-        parser = _SimplePageParser()
-        try:
-            parser.feed(res.body)
-            parser.close()
-        except Exception:
-            continue
-        text = re.sub(r'\s+', ' ', ' '.join(parser.text_chunks)).strip()
+
+        is_pdf = 'application/pdf' in (res.content_type or '').lower() or norm.lower().endswith('.pdf')
+        pdf_links = []
+        if is_pdf:
+            text = re.sub(r'\s+', ' ', res.body or '').strip()
+            text_lines = [ln.strip() for ln in (res.body or '').splitlines() if ln.strip()]
+        else:
+            parser = _SimplePageParser()
+            try:
+                parser.feed(res.body)
+                parser.close()
+            except Exception:
+                continue
+            text_lines = parser.text_chunks
+            text = re.sub(r'\s+', ' ', ' '.join(parser.text_chunks)).strip()
+            for lk in parser.links:
+                href = (lk.get('href') or '').strip()
+                if '.pdf' in href.lower():
+                    pdf_u = _normalize_url(urljoin(res.url or norm, href))
+                    if pdf_u and pdf_u not in visited and _same_domain(pdf_u, norm):
+                        if any(k in (pdf_u + ' ' + (lk.get('text') or '')).lower() for k in ('tuition', 'fee', 'bangladesh', 'entry', 'requirement', 'ielts', 'handbook', 'prospectus')):
+                            pdf_links.append((kind, pdf_u))
+
+        for extra_kind, extra_pdf in pdf_links[:2]:
+            if extra_pdf not in visited and (not robot_parser or robot_parser.can_fetch(DEFAULT_USER_AGENT, extra_pdf)):
+                visited.add(extra_pdf)
+                pdf_res = fetch_with_retry(fetcher, extra_pdf, max_retries=1, backoff_seconds=0.0)
+                if pdf_res.status == 200 and pdf_res.body:
+                    text = f"{text}\n{re.sub(r'\\s+', ' ', pdf_res.body).strip()}".strip()
+
         if not text:
             continue
-        structured = AiAssistedExtractor.extract_structured_fields(text[:12000], norm)
+        structured = AiAssistedExtractor.extract_structured_fields(text[:16000], norm)
         if kind in ('english', 'bangladesh'):
             for eng in structured.get('english') or []:
                 if eng.get('minimum_overall_score') is not None:
@@ -1763,24 +1816,60 @@ def _enrich_university_linked_policies(university, fetcher, robot_parser, visite
                 )
             acad = structured.get('academic') or {}
             if kind == 'bangladesh' and (acad.get('minimum_gpa') or acad.get('supporting_text')):
-                first_course = university.courses.filter(is_active=True).order_by('id').first()
-                if first_course is not None:
+                # Store Bangladesh-specific HSC / Bachelor structured rules cleanly against active courses
+                m_hsc = re.search(r'(?:HSC|Higher Secondary Certificate)[^\n.]{0,120}?([0-5](?:\.[0-9]{1,2})?)', text, re.I)
+                m_b_yr = re.search(r'(?:four[\s-]year|4[\s-]year|three[\s-]year|3[\s-]year)\s+Bachelor[^\n.]{0,140}', text, re.I)
+                bd_courses = list(university.courses.filter(is_active=True, is_approved=True).order_by('id')[:25])
+                for c_obj in bd_courses:
+                    q_gpa = acad.get('minimum_gpa')
+                    q_scale = acad.get('maximum_gpa_scale')
+                    q_text = acad.get('supporting_text') or text[:400]
+                    if c_obj.degree_level == Course.DEGREE_BACHELORS and m_hsc:
+                        try:
+                            q_gpa = Decimal(m_hsc.group(1)).quantize(Decimal('0.01'))
+                            q_scale = Decimal('5.00')
+                            q_text = m_hsc.group(0).strip()
+                        except InvalidOperation:
+                            pass
+                    elif c_obj.degree_level == Course.DEGREE_MASTERS and m_b_yr:
+                        q_text = m_b_yr.group(0).strip()
                     AcademicRequirement.objects.update_or_create(
-                        course=first_course,
+                        course=c_obj,
                         applicant_country='Bangladesh',
                         defaults={
-                            'qualification_level': first_course.degree_level,
-                            'minimum_gpa': acad.get('minimum_gpa'),
-                            'maximum_gpa_scale': acad.get('maximum_gpa_scale'),
-                            'supporting_text': (acad.get('supporting_text') or text[:400])[:500],
+                            'qualification_level': c_obj.degree_level,
+                            'minimum_gpa': q_gpa,
+                            'maximum_gpa_scale': q_scale,
+                            'supporting_text': q_text[:500],
                             'official_source_url': norm[:500],
+                            'verification_status': 'VERIFIED',
+                            'last_verified_at': now,
+                        },
+                    )
+        elif kind == 'tuition' and structured.get('tuition') and structured['tuition'].get('annual_fee'):
+            t_info = structured['tuition']
+            for c_obj in university.courses.filter(is_active=True, is_approved=True, tuition_fee__isnull=True)[:15]:
+                if resolve_field_policy(c_obj, 'tuition_fee')[0] == POLICY_LOCKED:
+                    continue
+                if t_info.get('currency'):
+                    TuitionFee.objects.update_or_create(
+                        course=c_obj,
+                        applicant_category='International',
+                        fee_type=t_info.get('fee_type') or 'annual',
+                        defaults={
+                            'currency': t_info['currency'],
+                            'annual_fee': t_info['annual_fee'],
+                            'fee_unit': t_info.get('fee_unit') or '',
+                            'academic_year': t_info.get('academic_year') or '',
+                            'official_source_url': norm[:500],
+                            'supporting_text': t_info.get('supporting_text', '')[:500],
                             'verification_status': 'VERIFIED',
                             'last_verified_at': now,
                         },
                     )
         elif kind == 'scholarship' and re.search(r'scholarship|bursary|tuition fee discount|merit award', text, re.I):
             clean_schol_lines = [
-                strip_scraped_boilerplate(ln) for ln in parser.text_chunks
+                strip_scraped_boilerplate(ln) for ln in text_lines
                 if len(ln.strip()) > 35 and is_clean_scholarship_text(ln)
             ]
             focused = next((ln for ln in clean_schol_lines if ln), '')
@@ -2019,7 +2108,7 @@ def _sync_normalized_course_records(university, course, extracted, res=None, cha
                 'annual_fee': course.tuition_fee if course.tuition_fee is not None else t_info.get('annual_fee'),
                 'total_program_fee': course.total_program_fee,
                 'additional_fees': course.additional_mandatory_fees,
-                'fee_unit': course.tuition_fee_period or t_info.get('fee_unit') or 'per year',
+                'fee_unit': course.tuition_fee_period or t_info.get('fee_unit') or '',
                 'academic_year': course.tuition_academic_year or t_info.get('academic_year', ''),
                 'official_source_url': course.tuition_source_url or src_url[:500],
                 'supporting_text': t_info.get('supporting_text', '')[:500],
@@ -2438,6 +2527,14 @@ def run_university_discovery_sync(
     from .source_adapters import extract_university_metadata_from_html, get_source_adapter
 
     adapter = get_source_adapter(getattr(university, 'adapter_key', 'generic_official'))
+    if adapter.adapter_key == 'generic_official' and getattr(university, 'country_id', None):
+        c_slug = (getattr(university.country, 'slug', '') or '').lower()
+        if c_slug == 'south-korea':
+            adapter = get_source_adapter('kr_university')
+        elif c_slug == 'australia':
+            adapter = get_source_adapter('au_cricos_style')
+        elif c_slug == 'united-kingdom':
+            adapter = get_source_adapter('uk_ucas_style')
     sync_settings = SyncSettings.get_solo()
     if max_pages is None:
         max_pages = sync_settings.default_max_pages_per_run
@@ -3118,6 +3215,14 @@ def enrich_university_course_details(
     from .source_adapters import get_source_adapter
 
     adapter = get_source_adapter(getattr(university, 'adapter_key', 'generic_official'))
+    if adapter.adapter_key == 'generic_official' and getattr(university, 'country_id', None):
+        c_slug = (getattr(university.country, 'slug', '') or '').lower()
+        if c_slug == 'south-korea':
+            adapter = get_source_adapter('kr_university')
+        elif c_slug == 'australia':
+            adapter = get_source_adapter('au_cricos_style')
+        elif c_slug == 'united-kingdom':
+            adapter = get_source_adapter('uk_ucas_style')
     seed_base = _normalize_url(university.official_website or university.course_catalogue_url)
     if fetcher is None:
         def _scoped_fetcher(target_url):
@@ -3198,17 +3303,17 @@ def enrich_university_course_details(
             extracted['academic_background_requirements'] = acad_struct['academic_background_requirements']
         extracted_ok += 1
 
-        locked_fields = set(
-            FieldSyncPolicy.objects.filter(university=university, policy=POLICY_LOCKED).values_list('field_name', flat=True)
-        )
+        if getattr(course, 'sync_update_policy', '') == POLICY_LOCKED:
+            continue
         changed = []
         for field_name in (
             'tuition_fee', 'currency', 'tuition_academic_year', 'tuition_fee_period',
             'min_ielts_overall', 'min_ielts_listening', 'min_ielts_reading', 'min_ielts_writing', 'min_ielts_speaking',
-            'min_pte_overall', 'duration', 'intake', 'faculty_department', 'campus', 'study_mode',
+            'min_pte_overall', 'duration', 'intake', 'faculty_department', 'campus', 'study_mode', 'teaching_language',
             'academic_background_requirements', 'subject_prerequisites', 'additional_requirements',
         ):
-            if field_name in locked_fields:
+            eff_policy, _ = resolve_field_policy(course, field_name)
+            if eff_policy == POLICY_LOCKED:
                 continue
             new_val = extracted.get(field_name)
             if new_val is None or new_val == '':
@@ -3217,6 +3322,17 @@ def enrich_university_course_details(
             if old_val in (None, '') or (field_name in ('tuition_fee', 'min_ielts_overall', 'min_pte_overall', 'intake') and old_val != new_val):
                 setattr(course, field_name, new_val)
                 changed.append(field_name)
+                if old_val not in (None, ''):
+                    CourseChangeHistory.objects.create(
+                        university=university,
+                        course=course,
+                        field_name=field_name,
+                        old_value=_to_str(old_val),
+                        new_value=_to_str(new_val),
+                        change_source=CourseChangeHistory.SOURCE_AUTO_UPDATE,
+                        source_url=res.url or url,
+                        reason='Verified course detail enrichment update',
+                    )
         has_acad_rule = bool(
             acad_struct.get('accepted_disciplines')
             or acad_struct.get('any_discipline')

@@ -3,6 +3,16 @@
 
 {% block object-tools-items %}
   <li>
+    <a href="{% url 'admin:core_course_data_quality' %}" class="viewsitelink">
+      Data Quality Dashboard
+    </a>
+  </li>
+  <li>
+    <a href="{% url 'admin:core_course_export_missing_xlsx' %}" class="viewsitelink">
+      Export Missing (.xlsx)
+    </a>
+  </li>
+  <li>
     <a href="{% url 'admin:core_course_csv_template' %}" class="viewsitelink">
       Download CSV Template
     </a>
@@ -10,7 +20,7 @@
   {% if has_add_permission %}
   <li>
     <a href="{% url 'admin:core_course_import_csv' %}" class="addlink">
-      Import Courses (CSV)
+      Import Courses (CSV / Excel)
     </a>
   </li>
   {% endif %}

@@ -122,29 +122,22 @@ class OfficialDomainVerificationService:
         final_url = _normalize_url(res.url or safe_url)
         meta = extract_university_metadata_from_html(res.body, final_url)
         if not meta.get('logo_url'):
-            header_logo = re.search(
-                r'<header[^>]*>.*?<img[^>]+src=["\']([^"\']+)["\']',
-                res.body,
-                re.I | re.S,
-            )
-            og_match = (
-                header_logo
-                or re.search(
-                    r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-                    res.body,
-                    re.I,
-                )
-                or re.search(
-                    r'<link[^>]+rel=["\'](?:apple-touch-icon|shortcut\s+icon|icon)["\'][^>]+href=["\']([^"\']+)["\']',
-                    res.body,
-                    re.I,
-                )
-            )
-            if og_match:
-                candidate_logo = _normalize_url(urljoin(final_url, og_match.group(1)))
-                if candidate_logo and canonical_domain(candidate_logo).endswith(canonical_domain(final_url)):
-                    if OfficialDomainVerificationService.validate_image_url(candidate_logo):
-                        meta['logo_url'] = candidate_logo
+            for img_pat in (
+                r'<header[^>]*>.*?<img[^>]+(?:src|data-src)=["\']([^"\']+)["\']',
+                r'<meta[^>]+property=["\']og:logo["\'][^>]+content=["\']([^"\']+)["\']',
+                r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+                r'<link[^>]+rel=["\'](?:apple-touch-icon|shortcut\s+icon|icon)["\'][^>]+href=["\']([^"\']+)["\']',
+            ):
+                og_match = re.search(img_pat, res.body, re.I | re.S)
+                if not og_match:
+                    continue
+                cand_src = og_match.group(1).strip()
+                if not cand_src or cand_src.lower().startswith('data:'):
+                    continue
+                candidate_logo = _normalize_url(urljoin(final_url, cand_src))
+                if candidate_logo and OfficialDomainVerificationService.validate_image_url(candidate_logo):
+                    meta['logo_url'] = candidate_logo
+                    break
 
         changed = []
         if final_url:

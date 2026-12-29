@@ -1,0 +1,94 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block content %}
+<div id="content-main">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:18px;">
+    <h1 style="margin:0;">StudyPath BD — Data Quality Dashboard</h1>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <a class="button" href="{% url 'admin:core_course_export_missing_xlsx' %}">Export Missing Data (.xlsx)</a>
+      <a class="button" href="{% url 'admin:core_course_import_csv' %}">Import Corrected CSV / Excel (.xlsx)</a>
+      <a class="button" href="{% url 'admin:core_coursesyncdraft_changelist' %}?status__exact=pending">Review Drafts ({{ summary.pending_drafts }})</a>
+      <a class="button" href="{% url 'admin:core_pendingcoursechange_changelist' %}">Review Changes</a>
+      <a class="button" href="{% url 'admin:core_lockedfieldpolicy_changelist' %}">Locked Fields</a>
+      <a class="button" href="{% url 'admin:core_coursechangehistory_changelist' %}">Restore History</a>
+    </div>
+  </div>
+
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin-bottom:22px;">
+    <div class="module" style="padding:12px;"><strong>Universities</strong><div style="font-size:22px;font-weight:700;">{{ summary.total_universities }}</div><small>Verified: {{ summary.verified_universities }} · No Courses: {{ summary.unis_without_courses }}</small></div>
+    <div class="module" style="padding:12px;"><strong>Missing Logos</strong><div style="font-size:22px;font-weight:700;">{{ summary.missing_logos }}</div><small>Active universities without verified logo</small></div>
+    <div class="module" style="padding:12px;"><strong>Missing Tuition</strong><div style="font-size:22px;font-weight:700;">{{ summary.missing_tuition }}</div><small>Out of {{ summary.total_courses }} active courses</small></div>
+    <div class="module" style="padding:12px;"><strong>Missing English</strong><div style="font-size:22px;font-weight:700;">{{ summary.missing_ielts }} IELTS / {{ summary.missing_pte }} PTE</div><small>Program-level scores missing</small></div>
+    <div class="module" style="padding:12px;"><strong>Missing BD Rules</strong><div style="font-size:22px;font-weight:700;">{{ summary.missing_bangladesh }}</div><small>Courses without Bangladesh-specific criteria</small></div>
+    <div class="module" style="padding:12px;"><strong>Missing Intakes / Sources</strong><div style="font-size:22px;font-weight:700;">{{ summary.missing_intakes }} / {{ summary.missing_sources }}</div><small>Scholarships missing on {{ summary.missing_scholarships_unis }} unis</small></div>
+    <div class="module" style="padding:12px;"><strong>Queue &amp; Quality</strong><div style="font-size:22px;font-weight:700;">{{ summary.pending_drafts }} Pending</div><small>Outdated: {{ summary.outdated_records }} · Duplicates: {{ summary.duplicate_records }} · Failed Tasks: {{ summary.failed_tasks }}</small></div>
+    <div class="module" style="padding:12px;"><strong>Last Sync</strong><div style="font-size:15px;font-weight:700;margin-top:4px;">{% if summary.last_sync %}{{ summary.last_sync|date:"Y-m-d H:i" }}{% else %}Never run{% endif %}</div><small>Auto daily sync: {% if summary.daily_sync_enabled %}Enabled{% else %}Disabled{% endif %}</small></div>
+  </div>
+
+  <div class="module" style="padding:16px;margin-bottom:22px;">
+    <h2>Quick Administrator Actions</h2>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;">
+      <form method="post" action="" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        {% csrf_token %}
+        <input type="hidden" name="action_type" value="scan_university">
+        <label for="id_scan_uni"><strong>Scan / Discover / Enrich University:</strong></label>
+        <select name="university_id" id="id_scan_uni" required>
+          <option value="">-- Select University --</option>
+          {% for u in universities_for_scan %}
+          <option value="{{ u.pk }}">{{ u.country.name }} — {{ u.name }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="button default">Run Scan &amp; Discover Courses</button>
+      </form>
+      <form method="post" action="">
+        {% csrf_token %}
+        <input type="hidden" name="action_type" value="retry_failed">
+        <button type="submit" class="button">Retry Failed Queue Tasks ({{ summary.failed_tasks }})</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="module" style="padding:16px;">
+    <h2>Country-Wise Data Quality Coverage</h2>
+    <table style="width:100%;">
+      <thead>
+        <tr>
+          <th>Country</th>
+          <th>Auth Scope</th>
+          <th>Recognized / Active</th>
+          <th>No Courses</th>
+          <th>Missing Logos</th>
+          <th>Bachelor's / Master's</th>
+          <th>Missing Tuition</th>
+          <th>Missing English</th>
+          <th>Missing BD Rules</th>
+          <th>Missing Intakes</th>
+          <th>Missing Sources</th>
+          <th>Pending</th>
+          <th>Completion %</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in country_rows %}
+        <tr>
+          <td><strong>{{ row.country }}</strong></td>
+          <td>{{ row.authoritative_scope|default:"—" }}</td>
+          <td>{{ row.total_recognized }} / {{ row.active_universities }}</td>
+          <td>{{ row.universities_without_courses }}</td>
+          <td>{{ row.missing_logos }}</td>
+          <td>{{ row.bachelors_courses }} / {{ row.masters_courses }}</td>
+          <td>{{ row.missing_tuition }}</td>
+          <td>{{ row.missing_english }}</td>
+          <td>{{ row.missing_bangladesh_requirements }}</td>
+          <td>{{ row.missing_intakes }}</td>
+          <td>{{ row.missing_source_urls }}</td>
+          <td>{{ row.pending_verification_records }}</td>
+          <td><strong>{{ row.completion_percent }}%</strong></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

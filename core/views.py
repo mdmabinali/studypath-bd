@@ -1099,9 +1099,21 @@ def api_country_coverage(request, country_slug):
 @never_cache
 def university_courses_api(request, slug):
     """Return paginated, searchable, strict degree-level matched courses for one University."""
+    search_q = (request.GET.get('q') or request.GET.get('search') or '').strip()
+    if settings.DEBUG:
+        if request.COOKIES.get('__qa_sim_503') == '1':
+            return JsonResponse({'ok': False, 'error': 'Simulated 503 for QA retry test.'}, status=503)
+        if search_q == '__qa_sim_503':
+            qa_tok = request.session.session_key or request.COOKIES.get('csrftoken') or request.META.get('REMOTE_ADDR', 'local')
+            qa_key = f'__qa_sim_503_{qa_tok}'
+            if not cache.get(qa_key):
+                cache.set(qa_key, 1, 60)
+                return JsonResponse({'ok': False, 'error': 'Simulated one-shot 503 for QA retry test.'}, status=503)
+            cache.delete(qa_key)
+            search_q = ''
+
     student_profile = _get_session_profile(request)
     target_degree = student_profile.study_level if student_profile is not None else None
-    search_q = (request.GET.get('q') or request.GET.get('search') or '').strip()
     uni = get_object_or_404(
         University.objects.select_related('country').prefetch_related(
             Prefetch(

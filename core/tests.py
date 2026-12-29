@@ -37,6 +37,7 @@ from .models import (
     CourseFieldChange,
     CourseIntake,
     CourseSyncDraft,
+    CrawlQueueTask,
     DiscoveryJob,
     EligibilityResult,
     EnglishRequirement,
@@ -4471,6 +4472,164 @@ class Phase2UpgradeRegressionTests(TestCase):
         audit = generate_full_database_quality_audit()
         self.assertEqual(len(audit), 6)
         self.assertIn('missing_bangladesh_requirements', audit[0])
+
+
+class Phase3DataCollectionAndAdminDashboardTests(TestCase):
+    """Regression suite covering Phase 3 Steps 3-12 improvements."""
+
+    def setUp(self):
+        self.kr, _ = Country.objects.get_or_create(slug='south-korea', defaults={'name': 'South Korea'})
+        self.au, _ = Country.objects.get_or_create(slug='australia', defaults={'name': 'Australia'})
+        User = get_user_model()
+        self.staff_user = User.objects.create_user(
+            username='qa_staff', email='qa@studypath.local', password='StrongPass123!', is_staff=True, is_superuser=True
+        )
+        self.regular_user = User.objects.create_user(
+            username='qa_regular', email='user@studypath.local', password='StrongPass123!', is_staff=False
+        )
+
+    def test_01_korea_bilingual_adapter_and_english_vs_korean_separation(self):
+        from .source_adapters import get_source_adapter
+
+        adapter = get_source_adapter('kr_university')
+        kr_html = '''
+        <html><body>
+          <h1>Bachelor of Global Business Administration (Korean Track)</h1>
+          <p>등록금: 4,200,000 KRW per semester</p>
+          <p>Requirements: TOPIK Level 4</p>
+          <p>Intake: Spring (March) / Fall (September)</p>
+        </body></html>
+        '''
+        ex_kr, _, _ = adapter.parse_program_response(
+            FetchResult(url='https://www.sejong.ac.kr/kor/program/bba', status=200, body=kr_html, content_type='text/html')
+        )
+        self.assertIsNotNone(ex_kr)
+        self.assertEqual(ex_kr['degree_level'], Course.DEGREE_BACHELORS)
+        self.assertEqual(ex_kr['teaching_language'], 'Korean')
+        self.assertEqual(ex_kr['currency'], 'KRW')
+        self.assertEqual(ex_kr['tuition_fee'], Decimal('4200000.00'))
+        self.assertEqual(ex_kr['tuition_fee_period'], 'per semester')
+        self.assertIn('TOPIK Level 4', ex_kr['additional_requirements'])
+        self.assertIn('Spring (March)', ex_kr['intake'])
+
+        en_html = '''
+        <html><body>
+          <h1>Master of Computer Science (English-taught)</h1>
+          <p>100% English Track. IELTS 6.5. Intake: Fall (September)</p>
+        </body></html>
+        '''
+        ex_en, _, _ = adapter.parse_program_response(
+            FetchResult(url='https://admission.kaist.ac.kr/en/cs', status=200, body=en_html, content_type='text/html')
+        )
+        self.assertEqual(ex_en['degree_level'], Course.DEGREE_MASTERS)
+        self.assertEqual(ex_en['teaching_language'], 'English')
+
+    def test_02_bangladesh_policy_and_locked_field_protection_during_enrichment(self):
+        from .course_discovery import enrich_university_course_details, _enrich_university_linked_policies
+
+        uni, _ = University.objects.get_or_create(
+            country=self.au,
+            name='BD Policy & Lock Uni',
+            defaults={
+                'official_website': 'https://www.bdlock.edu.au',
+                'bangladesh_requirements_url': 'https://www.bdlock.edu.au/international/bangladesh',
+            },
+        )
+        course = Course.objects.create(
+            university=uni,
+            name='Bachelor of Civil Engineering',
+            degree_level=Course.DEGREE_BACHELORS,
+            tuition_fee=Decimal('45000.00'),
+            currency='AUD',
+            tuition_fee_period='per year',
+            official_source_url='https://www.bdlock.edu.au/courses/civil',
+            is_approved=True,
+            is_active=True,
+        )
+        FieldSyncPolicy.objects.create(
+            course=course,
+            field_name='tuition_fee',
+            policy=POLICY_LOCKED,
+            notes='Verified manually',
+        )
+
+        pages = {
+            'https://www.bdlock.edu.au/courses/civil': FetchResult(
+                url='https://www.bdlock.edu.au/courses/civil',
+                status=200,
+                body='<html><body><h1>Bachelor of Civil Engineering</h1><p>Tuition: AUD 99,999</p><p>Duration: 4 years full-time</p><p>IELTS 6.5</p></body></html>',
+            ),
+            'https://www.bdlock.edu.au/international/bangladesh': FetchResult(
+                url='https://www.bdlock.edu.au/international/bangladesh',
+                status=200,
+                body='<html><body><h1>Bangladesh Entry Requirements</h1><p>Higher Secondary Certificate (HSC): minimum GPA 4.50 out of 5.00 required. IELTS 6.5 overall.</p></body></html>',
+            ),
+        }
+        fetcher = lambda url: pages.get(url, FetchResult(url=url, status=404))
+        enrich_university_course_details(uni, max_courses=5, request_delay=0.0, fetcher=fetcher)
+        _enrich_university_linked_policies(uni, fetcher, None, set())
+
+        course.refresh_from_db()
+        # Locked tuition_fee MUST remain 45000.00, while duration & IELTS enrich cleanly!
+        self.assertEqual(course.tuition_fee, Decimal('45000.00'))
+        self.assertEqual(course.duration, '4 years')
+        self.assertEqual(course.min_ielts_overall, Decimal('6.5'))
+        self.assertTrue(
+            AcademicRequirement.objects.filter(course=course, applicant_country='Bangladesh').exists()
+        )
+
+    def test_03_admin_data_quality_dashboard_permissions_and_xlsx_export(self):
+        dash_url = reverse('admin:core_course_data_quality')
+        xlsx_url = reverse('admin:core_course_export_missing_xlsx')
+
+        # Non-staff user MUST NOT access Admin dashboard or export
+        non_staff_client = Client()
+        non_staff_client.force_login(self.regular_user)
+        self.assertEqual(non_staff_client.get(dash_url).status_code, 302)
+        self.assertEqual(non_staff_client.get(xlsx_url).status_code, 302)
+
+        # Staff admin loads dashboard, exports valid .xlsx, and retries failed queue tasks
+        staff_client = Client()
+        staff_client.force_login(self.staff_user)
+        res_dash = staff_client.get(dash_url)
+        self.assertEqual(res_dash.status_code, 200)
+        self.assertContains(res_dash, 'Data Quality Dashboard')
+        self.assertContains(res_dash, 'Country-Wise Data Quality Coverage')
+
+        res_xlsx = staff_client.get(xlsx_url)
+        self.assertEqual(res_xlsx.status_code, 200)
+        self.assertIn('spreadsheetml.sheet', res_xlsx['Content-Type'])
+        self.assertTrue(res_xlsx.content.startswith(b'PK'))
+
+        uni, _ = University.objects.get_or_create(
+            country=self.kr, name='Queue Retry U', defaults={'official_website': 'https://queue-retry.ac.kr'}
+        )
+        t = CrawlQueueTask.objects.create(university=uni, country=self.kr, status=CrawlQueueTask.STATUS_FAILED, last_error='timeout')
+        res_post = staff_client.post(dash_url, {'action_type': 'retry_failed'})
+        self.assertEqual(res_post.status_code, 302)
+        t.refresh_from_db()
+        self.assertEqual(t.status, CrawlQueueTask.STATUS_PENDING)
+
+    def test_04_debug_only_qa_503_hook_isolated_from_production(self):
+        from django.test import override_settings
+
+        uni, _ = University.objects.get_or_create(
+            country=self.au, name='QA Retry Uni', slug='qa-retry-uni', defaults={'official_website': 'https://qa-retry.edu.au'}
+        )
+        url = reverse('core:university_courses_api', kwargs={'slug': uni.slug})
+        c = Client()
+        c.cookies['__qa_sim_503'] = '1'
+        with override_settings(DEBUG=True):
+            self.assertEqual(c.get(url).status_code, 503)
+        with override_settings(DEBUG=False):
+            self.assertEqual(c.get(url).status_code, 200)
+
+        # Verify one-shot DEBUG retry sequence (?q=__qa_sim_503 -> 503 first, 200 on Retry)
+        c2 = Client()
+        with override_settings(DEBUG=True):
+            self.assertEqual(c2.get(url, {'q': '__qa_sim_503'}).status_code, 503)
+            self.assertEqual(c2.get(url, {'q': '__qa_sim_503'}).status_code, 200)
+
 
 
 

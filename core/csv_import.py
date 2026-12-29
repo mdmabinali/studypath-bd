@@ -142,6 +142,99 @@ def build_csv_template_bytes():
     return ('\ufeff' + buffer.getvalue()).encode('utf-8')
 
 
+def _col_letter(idx):
+    out = ''
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def build_missing_courses_xlsx_bytes(courses_queryset, limit=500):
+    """Build a valid Excel (.xlsx) workbook of courses with missing data using Python stdlib only."""
+    from xml.sax.saxutils import escape as xml_escape
+
+    rows = [CSV_TEMPLATE_COLUMNS]
+    for c in courses_queryset.select_related('university')[:limit]:
+        rows.append([
+            c.name or '',
+            c.program_code or '',
+            c.degree_level or '',
+            str(c.tuition_fee) if c.tuition_fee is not None else '',
+            c.currency or '',
+            c.tuition_academic_year or '',
+            c.tuition_fee_period or '',
+            c.duration or '',
+            c.intake or '',
+            str(c.min_ielts_overall) if c.min_ielts_overall is not None else '',
+            str(c.min_ielts_listening) if c.min_ielts_listening is not None else '',
+            str(c.min_ielts_reading) if c.min_ielts_reading is not None else '',
+            str(c.min_ielts_writing) if c.min_ielts_writing is not None else '',
+            str(c.min_ielts_speaking) if c.min_ielts_speaking is not None else '',
+            str(c.min_gpa_cgpa) if c.min_gpa_cgpa is not None else '',
+            c.grading_scale or '',
+            c.academic_background_requirements or '',
+            c.scholarship_details or '',
+            c.official_source_url or '',
+            c.verification_date.isoformat() if c.verification_date else '',
+            'FALSE' if not c.is_demo else 'TRUE',
+            'TRUE' if c.is_active else 'FALSE',
+        ])
+
+    row_xml_parts = []
+    for r_idx, row_vals in enumerate(rows, start=1):
+        cell_parts = []
+        for c_idx, val in enumerate(row_vals):
+            ref = f'{_col_letter(c_idx)}{r_idx}'
+            cell_parts.append(f'<c r="{ref}" t="inlineStr"><is><t>{xml_escape(str(val))}</t></is></c>')
+        row_xml_parts.append(f'<row r="{r_idx}">{"".join(cell_parts)}</row>')
+
+    sheet1 = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        f'{"".join(row_xml_parts)}'
+        '</sheetData></worksheet>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '</Types>'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>'
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Missing_Courses_Data" sheetId="1" r:id="rId1"/></sheets>'
+        '</workbook>'
+    )
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '</Relationships>'
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr('[Content_Types].xml', content_types)
+        zf.writestr('_rels/.rels', rels)
+        zf.writestr('xl/workbook.xml', workbook)
+        zf.writestr('xl/_rels/workbook.xml.rels', wb_rels)
+        zf.writestr('xl/worksheets/sheet1.xml', sheet1)
+    return buf.getvalue()
+
+
 def _xlsx_col_index(cell_ref):
     letters = ''.join(ch for ch in (cell_ref or '') if ch.isalpha()).upper()
     idx = 0
