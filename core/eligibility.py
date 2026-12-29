@@ -40,12 +40,12 @@ INTERNAL_LANGUAGE_NOT_MET = 'LANGUAGE_REQUIREMENT_NOT_MET'
 INTERNAL_DEGREE_NOT_ELIGIBLE = 'DEGREE_LEVEL_NOT_ELIGIBLE'
 
 STATUS_LABELS = {
-    STATUS_ELIGIBLE: 'Meets Verified Criteria',
+    STATUS_ELIGIBLE: 'Verified Match',
     STATUS_POTENTIALLY_ELIGIBLE: 'Potential Match',
-    STATUS_PROFILE_INCOMPLETE: 'Profile Incomplete',
+    STATUS_PROFILE_INCOMPLETE: 'More Information Required',
     STATUS_IMPROVEMENT_REQUIRED: 'Improvement Required',
-    STATUS_NOT_ELIGIBLE: 'Requirements Not Met',
-    STATUS_INSUFFICIENT_INFO: 'University Data Incomplete',
+    STATUS_NOT_ELIGIBLE: 'Not Eligible',
+    STATUS_INSUFFICIENT_INFO: 'More Information Required',
 }
 
 NO_ENGLISH_NOTICE = (
@@ -169,7 +169,10 @@ def _evaluate_academic(profile, course):
         })
         if not met:
             failed = True
-            reasons.append(f'SSC GPA {profile.ssc_gpa:.2f} is below the minimum {min_ssc:.2f}.')
+            gap = (min_ssc - profile.ssc_gpa).quantize(Decimal('0.01'))
+            reasons.append(
+                f'Required SSC GPA: {min_ssc:.2f} · Your SSC GPA: {profile.ssc_gpa:.2f} · Improvement Required: {gap:.2f}.'
+            )
         else:
             reasons.append(f'SSC GPA {profile.ssc_gpa:.2f} meets the minimum {min_ssc:.2f}.')
 
@@ -184,7 +187,10 @@ def _evaluate_academic(profile, course):
         })
         if not met:
             failed = True
-            reasons.append(f'HSC GPA {profile.hsc_gpa:.2f} is below the minimum {min_hsc:.2f}.')
+            gap = (min_hsc - profile.hsc_gpa).quantize(Decimal('0.01'))
+            reasons.append(
+                f'Required HSC GPA: {min_hsc:.2f} · Your HSC GPA: {profile.hsc_gpa:.2f} · Improvement Required: {gap:.2f}.'
+            )
         else:
             reasons.append(f'HSC GPA {profile.hsc_gpa:.2f} meets the minimum {min_hsc:.2f}.')
 
@@ -200,8 +206,9 @@ def _evaluate_academic(profile, course):
             })
             if not met:
                 failed = True
+                gap = (min_bachelor - profile.bachelor_cgpa).quantize(Decimal('0.01'))
                 reasons.append(
-                    f"Bachelor's CGPA {profile.bachelor_cgpa:.2f} is below the minimum {min_bachelor:.2f}."
+                    f"Required Bachelor's CGPA: {min_bachelor:.2f} · Your CGPA: {profile.bachelor_cgpa:.2f} · Improvement Required: {gap:.2f}."
                 )
             else:
                 reasons.append(
@@ -346,8 +353,10 @@ def _evaluate_english(profile, course, student_english_bands=None):
                             if stu_b is None:
                                 band_pending_pass = True
                             elif Decimal(str(stu_b)) < min_b:
+                                stu_b_dec = Decimal(str(stu_b)).quantize(Decimal('0.1'))
+                                gap_b = (min_b - stu_b_dec).quantize(Decimal('0.1'))
                                 band_failed_msgs.append(
-                                    f'IELTS {b_name.capitalize()} {stu_b} is below required {min_b:.1f}.'
+                                    f'Required IELTS {b_name.capitalize()}: {min_b:.1f} · Your {b_name.capitalize()}: {stu_b_dec:.1f} · Improvement Required: {gap_b:.1f}.'
                                 )
                         if band_failed_msgs:
                             failed_band = True
@@ -376,8 +385,9 @@ def _evaluate_english(profile, course, student_english_bands=None):
                         f'Your IELTS score {profile.ielts_overall:.1f} meets the minimum requirement ({req_ielts:.1f}){policy_tag}.'
                     )
             else:
+                gap = (req_ielts - profile.ielts_overall).quantize(Decimal('0.1'))
                 failed_checks.append(
-                    f'Your IELTS score {profile.ielts_overall:.1f} is below the minimum requirement ({req_ielts:.1f}){policy_tag}.'
+                    f'Required IELTS: {req_ielts:.1f}{policy_tag} · Your IELTS: {profile.ielts_overall:.1f} · Improvement Required: {gap:.1f}.'
                 )
         else:
             unverified_course_checks.append(
@@ -406,8 +416,9 @@ def _evaluate_english(profile, course, student_english_bands=None):
                         f'Your PTE Academic score {profile.pte_overall} meets the minimum requirement ({req_pte}){policy_tag}.'
                     )
             else:
+                gap_pte = int(req_pte) - int(profile.pte_overall)
                 failed_checks.append(
-                    f'Your PTE Academic score {profile.pte_overall} is below the minimum requirement ({req_pte}){policy_tag}.'
+                    f'Required PTE Academic: {req_pte}{policy_tag} · Your PTE: {profile.pte_overall} · Improvement Required: {gap_pte}.'
                 )
         else:
             unverified_course_checks.append(
@@ -737,9 +748,9 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
         'status_label': status_label,
         'checks': checks,
         'academic_status': academic_status,
-        'academic_status_label': STATUS_LABELS.get(academic_status, 'University Data Incomplete'),
+        'academic_status_label': STATUS_LABELS.get(academic_status, 'More Information Required'),
         'english_status': english_status,
-        'english_status_label': STATUS_LABELS.get(english_status, 'University Data Incomplete'),
+        'english_status_label': STATUS_LABELS.get(english_status, 'More Information Required'),
         'subject_status': subject_match['subject_status'],
         'subject_category': subject_match['category'],
         'subject_category_label': subject_match['category_label'],

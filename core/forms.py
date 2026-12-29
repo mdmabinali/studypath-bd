@@ -194,8 +194,8 @@ class CourseCSVImportForm(forms.Form):
         help_text='All courses in this CSV will be linked to this university.',
     )
     csv_file = forms.FileField(
-        label='CSV file',
-        help_text='Upload a .csv file (max 2 MB). Download the CSV template above first.',
+        label='CSV or Excel (.xlsx) file',
+        help_text='Upload a .csv or .xlsx file (max 2 MB). Download the CSV template above first.',
     )
     import_mode = forms.ChoiceField(
         choices=IMPORT_MODE_CHOICES,

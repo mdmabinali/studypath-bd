@@ -924,7 +924,7 @@ button {
     height: 70px;
   }
 
-  .navright span {
+  .navright > span {
     display: none;
   }
 
@@ -1923,13 +1923,19 @@ button {
 }
 
 /* Eligibility Engine, Course Sections & Official Sources (preserving StudyPath design) */
+.unilogo.unilogo-dark {
+  background: #172540;
+  border-color: #253b64;
+  color: #f8fafc;
+}
+
 .unilogo img {
   width: 100%;
   height: 100%;
   object-fit: contain;
   border-radius: 10px;
-  background: #fff;
-  padding: 3px;
+  background: transparent;
+  padding: 4px;
   display: block;
 }
 

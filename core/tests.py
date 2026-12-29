@@ -565,7 +565,7 @@ class Phase3BAdminCSVAndBulkTests(TestCase):
     def test_invalid_uploaded_files_are_rejected(self):
         import_url = reverse('admin:core_course_import_csv')
 
-        # Wrong file extension (.xlsx)
+        # Corrupt .xlsx content
         res_xlsx = self.staff_client.post(
             import_url,
             data={
@@ -576,7 +576,20 @@ class Phase3BAdminCSVAndBulkTests(TestCase):
             },
         )
         self.assertEqual(res_xlsx.status_code, 200)
-        self.assertContains(res_xlsx, 'Please upload a .csv file')
+        self.assertContains(res_xlsx, 'Invalid Excel (.xlsx) workbook file.')
+
+        # Wrong file extension (.txt)
+        res_txt = self.staff_client.post(
+            import_url,
+            data={
+                'step': 'preview',
+                'university': self.melbourne.pk,
+                'import_mode': 'create_only',
+                'csv_file': SimpleUploadedFile('courses.txt', b'not-csv', content_type='text/plain'),
+            },
+        )
+        self.assertEqual(res_txt.status_code, 200)
+        self.assertContains(res_txt, 'Invalid file type')
 
         # Binary content inside .csv
         res_bin = self.staff_client.post(
@@ -2374,7 +2387,7 @@ class Phase8AcceptanceTests14Scenarios(TestCase):
         self._save_student(ssc_gpa='5.00', hsc_gpa='4.80', ielts_overall='6.5', pte_overall='')
         det_bs = self.client.get(reverse('core:course_detail_api', kwargs={'course_id': self.bs_course.pk})).json()
         self.assertEqual(det_bs['course']['eligibility']['overall_status'], 'eligible')
-        self.assertEqual(det_bs['course']['eligibility']['status_label'], 'Meets Verified Criteria')
+        self.assertEqual(det_bs['course']['eligibility']['status_label'], 'Verified Match')
 
         # Test 3: Master + IELTS 6.5 (with matching subject)
         self._save_student(bachelor_cgpa='3.85', bachelor_passing_year='2025', bachelor_subject_raw='Computer Science', ielts_overall='6.5', pte_overall='')
@@ -3512,10 +3525,9 @@ class StrictEligibilityFilteringAndDeduplicationTests(TestCase):
             self.assertIn(
                 c['eligibility']['status_label'],
                 (
-                    'Meets Verified Criteria',
+                    'Verified Match',
                     'Potential Match',
-                    'Profile Incomplete',
-                    'University Data Incomplete',
+                    'More Information Required',
                 ),
             )
 
@@ -3957,7 +3969,7 @@ class Phase1CriticalDataQualityAndMatchingTests(TestCase):
         course.save()
         ev2 = evaluate_course_eligibility(profile, course)
         self.assertEqual(ev2['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
-        self.assertEqual(ev2['status_label'], 'Meets Verified Criteria')
+        self.assertEqual(ev2['status_label'], 'Verified Match')
 
     def test_05_non_bd_or_blank_scale_never_treated_as_hsc_gpa(self):
         stpm_course = Course.objects.create(
@@ -4006,7 +4018,7 @@ class Phase1CriticalDataQualityAndMatchingTests(TestCase):
         ev = evaluate_course_eligibility(profile, course)
         self.assertEqual(ev['checks']['prerequisites'], 'UNKNOWN')
         self.assertEqual(ev['overall_status'], EligibilityResult.STATUS_PROFILE_INCOMPLETE)
-        self.assertEqual(ev['status_label'], 'Profile Incomplete')
+        self.assertEqual(ev['status_label'], 'More Information Required')
 
     def test_07_low_hsc_gpa_classified_improvement_required_and_excluded(self):
         course = Course.objects.create(
@@ -4184,6 +4196,281 @@ class Phase1CriticalDataQualityAndMatchingTests(TestCase):
                 first_name='Zero', last_name='Phone', mobile='000-000-0000', email='z@example.com',
                 ssc_gpa=Decimal('4.50'), ssc_passing_year=2022, hsc_gpa=Decimal('4.50'), hsc_passing_year=2024,
             ).full_clean()
+
+
+class Phase2UpgradeRegressionTests(TestCase):
+    """Regression suite covering Phase 2 Steps 1-8 fixes."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.au, _ = Country.objects.get_or_create(slug='australia', defaults={'name': 'Australia'})
+        self.uk, _ = Country.objects.get_or_create(slug='united-kingdom', defaults={'name': 'United Kingdom'})
+
+    def test_01_white_svg_logo_surface_detection(self):
+        from .views import _resolve_logo_surface
+
+        self.assertEqual(_resolve_logo_surface('/static/core/logos/james-cook-university.svg'), 'dark')
+        self.assertEqual(_resolve_logo_surface('/static/core/logos/university-of-glasgow.svg'), 'dark')
+        self.assertEqual(_resolve_logo_surface('/static/core/logos/murdoch-university.svg'), 'light')
+        self.assertEqual(_resolve_logo_surface(''), 'light')
+
+    def test_02_faculty_department_noise_rejected_and_cleaned(self):
+        from .course_discovery import (
+            cleanup_noisy_faculty_departments,
+            extract_course_from_html,
+            is_valid_faculty_department,
+        )
+
+        self.assertFalse(is_valid_faculty_department('Fees and Scholarships'))
+        self.assertFalse(
+            is_valid_faculty_department(
+                "You can't apply to this course until you're at Cambridge."
+            )
+        )
+        self.assertTrue(is_valid_faculty_department('College of Science and Engineering'))
+
+        noisy_html = '''
+        <html><body>
+          <h1>Bachelor of Science</h1>
+          <p>Faculty: Fees and Scholarships</p>
+          <p>Duration: 3 years full-time</p>
+        </body></html>
+        '''
+        extracted, _, _ = extract_course_from_html(noisy_html, 'https://www.jcu.edu.au/courses/bsc')
+        self.assertIsNotNone(extracted)
+        self.assertEqual(extracted['faculty_department'], '')
+
+        uni, _ = University.objects.get_or_create(
+            country=self.au, name='Faculty Test Uni', defaults={'official_website': 'https://www.jcu.edu.au'}
+        )
+        bad_c = Course.objects.create(
+            university=uni,
+            name='Bachelor of Science',
+            degree_level=Course.DEGREE_BACHELORS,
+            faculty_department='Fees and Scholarships',
+            is_approved=True,
+            is_active=True,
+        )
+        good_c = Course.objects.create(
+            university=uni,
+            name='Bachelor of Arts',
+            degree_level=Course.DEGREE_BACHELORS,
+            faculty_department='College of Arts, Society and Education',
+            is_approved=True,
+            is_active=True,
+        )
+        res = cleanup_noisy_faculty_departments(apply=True)
+        self.assertEqual(res['cleaned_faculty_departments'], 1)
+        bad_c.refresh_from_db()
+        good_c.refresh_from_db()
+        self.assertEqual(bad_c.faculty_department, '')
+        self.assertEqual(good_c.faculty_department, 'College of Arts, Society and Education')
+
+    def test_03_excel_xlsx_bulk_import_and_lock_protection(self):
+        import io
+        import zipfile
+        from .csv_import import decode_uploaded_csv
+
+        uni, _ = University.objects.get_or_create(
+            country=self.uk, name='Excel Import U', defaults={'official_website': 'https://excel-u.ac.uk'}
+        )
+        # Lock tuition_fee manually at university level before import
+        FieldSyncPolicy.objects.create(
+            university=uni, field_name='tuition_fee', policy=POLICY_LOCKED, notes='Admin verified manually'
+        )
+        existing = Course.objects.create(
+            university=uni,
+            name='Bachelor of Software Systems',
+            program_code='BSS01',
+            degree_level=Course.DEGREE_BACHELORS,
+            tuition_fee=Decimal('22000.00'),
+            currency='GBP',
+            is_approved=True,
+            is_active=True,
+        )
+
+        # Build valid minimal .xlsx workbook containing 2 rows (update locked course + add new course)
+        content_types = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '</Types>'
+        )
+        rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>'
+        )
+        workbook = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Courses" sheetId="1" r:id="rId1"/></sheets>'
+            '</workbook>'
+        )
+        wb_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '</Relationships>'
+        )
+        sheet1 = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>course_name</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>program_code</t></is></c>'
+            '<c r="C1" t="inlineStr"><is><t>degree_level</t></is></c>'
+            '<c r="D1" t="inlineStr"><is><t>tuition_fee</t></is></c>'
+            '<c r="E1" t="inlineStr"><is><t>currency</t></is></c>'
+            '<c r="F1" t="inlineStr"><is><t>duration</t></is></c>'
+            '</row>'
+            '<row r="2">'
+            '<c r="A2" t="inlineStr"><is><t>Bachelor of Software Systems</t></is></c>'
+            '<c r="B2" t="inlineStr"><is><t>BSS01</t></is></c>'
+            '<c r="C2" t="inlineStr"><is><t>bachelors</t></is></c>'
+            '<c r="D2" t="inlineStr"><is><t>99999</t></is></c>'
+            '<c r="E2" t="inlineStr"><is><t>GBP</t></is></c>'
+            '<c r="F2" t="inlineStr"><is><t>3 years full-time</t></is></c>'
+            '</row>'
+            '<row r="3">'
+            '<c r="A3" t="inlineStr"><is><t>Master of Artificial Intelligence</t></is></c>'
+            '<c r="B3" t="inlineStr"><is><t>MAI02</t></is></c>'
+            '<c r="C3" t="inlineStr"><is><t>masters</t></is></c>'
+            '<c r="D3" t="inlineStr"><is><t>31000</t></is></c>'
+            '<c r="E3" t="inlineStr"><is><t>GBP</t></is></c>'
+            '<c r="F3" t="inlineStr"><is><t>1 year full-time</t></is></c>'
+            '</row>'
+            '</sheetData></worksheet>'
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('[Content_Types].xml', content_types)
+            zf.writestr('_rels/.rels', rels)
+            zf.writestr('xl/workbook.xml', workbook)
+            zf.writestr('xl/_rels/workbook.xml.rels', wb_rels)
+            zf.writestr('xl/worksheets/sheet1.xml', sheet1)
+
+        upload = SimpleUploadedFile(
+            'courses_import.xlsx',
+            buf.getvalue(),
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        csv_text = decode_uploaded_csv(upload)
+        preview = validate_csv_import(csv_text, university=uni, import_mode='update_existing')
+        self.assertTrue(preview['can_import'])
+        self.assertEqual(preview['summary']['error_count'], 0)
+        summary = execute_csv_import(csv_text, university=uni, import_mode='update_existing')
+        self.assertEqual(summary['created_count'], 1)
+        self.assertEqual(summary['updated_count'], 1)
+
+        existing.refresh_from_db()
+        # Locked tuition_fee MUST NOT be overwritten to 99999!
+        self.assertEqual(existing.tuition_fee, Decimal('22000.00'))
+        self.assertEqual(existing.duration, '3 years full-time')
+        self.assertTrue(Course.objects.filter(university=uni, program_code='MAI02').exists())
+
+    def test_04_step6_improvement_required_gap_math_and_five_labels(self):
+        uni, _ = University.objects.get_or_create(
+            country=self.au, name='Gap Math Uni', defaults={'official_website': 'https://gap-math.edu.au'}
+        )
+        course = Course.objects.create(
+            university=uni,
+            name='Bachelor of Nursing',
+            degree_level=Course.DEGREE_BACHELORS,
+            min_hsc_gpa=Decimal('4.50'),
+            grading_scale='HSC GPA 5.00',
+            min_ielts_overall=Decimal('6.5'),
+            official_source_url='https://gap-math.edu.au/nursing',
+            verification_date=date(2026, 6, 1),
+            is_verified=True,
+            is_approved=True,
+            is_active=True,
+        )
+        profile = StudentProfile.objects.create(
+            first_name='Mina', last_name='Islam', mobile='+8801712340000', email='mina@example.com',
+            ssc_gpa=Decimal('4.80'), ssc_passing_year=2022, hsc_gpa=Decimal('4.80'), hsc_passing_year=2024,
+            ielts_overall=Decimal('6.0'),
+        )
+        ev = evaluate_course_eligibility(profile, course)
+        self.assertEqual(ev['status_label'], 'Improvement Required')
+        joined = ' '.join(ev['reasons'])
+        self.assertIn('Required IELTS: 6.5', joined)
+        self.assertIn('Your IELTS: 6.0', joined)
+        self.assertIn('Improvement Required: 0.5', joined)
+
+    def test_05_per_student_cache_isolation_and_audit_report(self):
+        from .source_adapters import generate_full_database_quality_audit
+
+        uni, _ = University.objects.get_or_create(
+            country=self.au, name='Cache Iso Uni', defaults={'official_website': 'https://cache-iso.edu.au'}
+        )
+        Course.objects.create(
+            university=uni,
+            name='Bachelor of Commerce',
+            degree_level=Course.DEGREE_BACHELORS,
+            official_source_url='https://cache-iso.edu.au/bcom',
+            verification_date=date(2026, 6, 1),
+            is_verified=True,
+            is_approved=True,
+            is_active=True,
+        )
+        Course.objects.create(
+            university=uni,
+            name='Master of Commerce',
+            degree_level=Course.DEGREE_MASTERS,
+            official_source_url='https://cache-iso.edu.au/mcom',
+            verification_date=date(2026, 6, 1),
+            is_verified=True,
+            is_approved=True,
+            is_active=True,
+        )
+
+        # Student A: HSC-only (sees Bachelors only)
+        client_a = Client()
+        client_a.post(
+            reverse('core:save_profile'),
+            data={
+                'first_name': 'StudentA', 'last_name': 'HSC', 'mobile': '+8801711111101',
+                'email': 'a@iso.com', 'ssc_gpa': '4.80', 'ssc_passing_year': '2022',
+                'hsc_gpa': '4.80', 'hsc_passing_year': '2024',
+            },
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        # Student B: Master's profile (sees Masters only)
+        client_b = Client()
+        client_b.post(
+            reverse('core:save_profile'),
+            data={
+                'first_name': 'StudentB', 'last_name': 'MSc', 'mobile': '+8801711111102',
+                'email': 'b@iso.com', 'ssc_gpa': '4.80', 'ssc_passing_year': '2018',
+                'hsc_gpa': '4.80', 'hsc_passing_year': '2020',
+                'bachelor_cgpa': '3.50', 'bachelor_passing_year': '2024',
+            },
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+
+        sum_a = client_a.get(reverse('core:recommendations_summary_api')).json()
+        sum_b = client_b.get(reverse('core:recommendations_summary_api')).json()
+        self.assertEqual(sum_a['study_level'], Course.DEGREE_BACHELORS)
+        self.assertEqual(sum_b['study_level'], Course.DEGREE_MASTERS)
+
+        # Repeat request on client_b hits cache with zero DB queries beyond session lookup!
+        res_b2 = client_b.get(reverse('core:universities_api'), {'country': 'Australia'})
+        self.assertEqual(res_b2.status_code, 200)
+        with self.assertNumQueries(2):
+            res_b3 = client_b.get(reverse('core:universities_api'), {'country': 'Australia'})
+        self.assertEqual(res_b3.status_code, 200)
+
+        audit = generate_full_database_quality_audit()
+        self.assertEqual(len(audit), 6)
+        self.assertIn('missing_bangladesh_requirements', audit[0])
 
 
 

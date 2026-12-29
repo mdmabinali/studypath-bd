@@ -521,3 +521,110 @@ def reconcile_country_university_coverage(
         defaults=defaults,
     )
     return coverage
+
+
+def generate_full_database_quality_audit():
+    """
+    Generate a read-only 6-country database quality coverage audit across all destinations,
+    distinguishing missing information from not-applicable fields and quarantined/outdated records.
+    """
+    from datetime import timedelta
+    from django.db.models import Count, Q
+    from .models import AcademicRequirement, Campus, CourseSyncDraft, Scholarship
+
+    stale_cutoff = timezone.now().date() - timedelta(days=180)
+    report = []
+    for c in Country.objects.filter(is_active=True).order_by('display_order', 'name'):
+        cov = CountryDiscoveryCoverage.objects.filter(country=c).first()
+        unis = University.objects.filter(country=c)
+        active_unis = unis.filter(is_active=True)
+        recognized = active_unis.filter(recognition_status=University.RECOGNITION_RECOGNIZED).count()
+        verified_domains = active_unis.exclude(official_domain='').count()
+        unis_without_courses = (
+            active_unis.annotate(
+                ac=Count(
+                    'courses',
+                    filter=Q(courses__is_active=True, courses__is_approved=True, courses__is_duplicate_merged=False),
+                )
+            )
+            .filter(ac=0)
+            .count()
+        )
+        missing_logos = active_unis.filter(logo_url='').exclude(logo_status='downloaded').count()
+        missing_campus_uni_ids = set(
+            active_unis.filter(campus_location='', city='', state_province='')
+            .exclude(campuses__isnull=False)
+            .values_list('id', flat=True)
+        )
+
+        courses = Course.objects.filter(
+            university__country=c, is_active=True, is_approved=True, is_duplicate_merged=False
+        )
+        b_cnt = courses.filter(degree_level=Course.DEGREE_BACHELORS).count()
+        m_cnt = courses.filter(degree_level=Course.DEGREE_MASTERS).count()
+        total_c = courses.count()
+
+        missing_tuition = courses.filter(tuition_fee__isnull=True, total_program_fee__isnull=True).count()
+        missing_eng = courses.filter(min_ielts_overall__isnull=True, min_pte_overall__isnull=True).count()
+        with_acad_ids = set(
+            AcademicRequirement.objects.filter(
+                course__university__country=c, course__is_active=True, course__is_approved=True
+            ).values_list('course_id', flat=True)
+        )
+        missing_academic = courses.exclude(
+            Q(id__in=with_acad_ids)
+            | ~Q(academic_background_requirements='')
+            | Q(min_hsc_gpa__isnull=False)
+            | Q(min_bachelor_cgpa__isnull=False)
+            | Q(min_gpa_cgpa__isnull=False)
+        ).count()
+        bd_rule_course_ids = set(
+            AcademicRequirement.objects.filter(
+                course__university__country=c,
+                course__is_active=True,
+                course__is_approved=True,
+                applicant_country__iexact='Bangladesh',
+            ).values_list('course_id', flat=True)
+        )
+        missing_bd = courses.exclude(id__in=bd_rule_course_ids).count()
+        missing_intakes = courses.filter(intake='').count()
+        missing_campus_courses = courses.filter(campus='', university_id__in=missing_campus_uni_ids).count()
+        missing_sources = courses.filter(official_source_url='').count()
+
+        active_schol_uni_ids = set(
+            Scholarship.objects.filter(university__country=c, is_active=True).values_list('university_id', flat=True)
+        )
+        missing_scholarships_unis = active_unis.exclude(id__in=active_schol_uni_ids).exclude(
+            scholarship_page_url__startswith='http'
+        ).count()
+
+        duplicates_merged = Course.objects.filter(university__country=c, is_duplicate_merged=True).count()
+        outdated = courses.filter(Q(verification_date__isnull=True) | Q(verification_date__lt=stale_cutoff)).count()
+        pending_verif = CourseSyncDraft.objects.filter(
+            university__country=c, status=CourseSyncDraft.STATUS_PENDING
+        ).count() + Course.objects.filter(university__country=c, is_active=True, is_approved=False).count()
+
+        report.append({
+            'country': c.name,
+            'authoritative_scope': cov.authoritative_institution_count if cov else None,
+            'total_recognized': recognized,
+            'verified_domains': verified_domains,
+            'active_universities': active_unis.count(),
+            'universities_without_courses': unis_without_courses,
+            'bachelors_courses': b_cnt,
+            'masters_courses': m_cnt,
+            'total_active_courses': total_c,
+            'missing_logos': missing_logos,
+            'missing_tuition': missing_tuition,
+            'missing_scholarships_unis': missing_scholarships_unis,
+            'missing_english': missing_eng,
+            'missing_academic': missing_academic,
+            'missing_bangladesh_requirements': missing_bd,
+            'missing_intakes': missing_intakes,
+            'missing_campus_courses': missing_campus_courses,
+            'missing_source_urls': missing_sources,
+            'duplicate_records_merged': duplicates_merged,
+            'outdated_records': outdated,
+            'pending_verification_records': pending_verif,
+        })
+    return report

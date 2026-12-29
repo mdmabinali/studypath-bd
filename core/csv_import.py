@@ -1,5 +1,7 @@
 import csv
 import io
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
@@ -140,24 +142,90 @@ def build_csv_template_bytes():
     return ('\ufeff' + buffer.getvalue()).encode('utf-8')
 
 
+def _xlsx_col_index(cell_ref):
+    letters = ''.join(ch for ch in (cell_ref or '') if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord('A') + 1)
+    return max(0, idx - 1)
+
+
+def _xlsx_bytes_to_csv_text(raw_bytes):
+    """Convert first sheet of an uploaded .xlsx workbook to UTF-8 CSV text using Python stdlib only."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    except zipfile.BadZipFile as exc:
+        raise ValidationError('Invalid Excel (.xlsx) workbook file.') from exc
+
+    with zf:
+        shared_strings = []
+        if 'xl/sharedStrings.xml' in zf.namelist():
+            root = ET.fromstring(zf.read('xl/sharedStrings.xml'))
+            for si in root.findall('{*}si'):
+                parts = [t.text or '' for t in si.iter() if t.tag.endswith('}t')]
+                shared_strings.append(''.join(parts))
+
+        sheet_names = sorted(
+            name for name in zf.namelist() if name.startswith('xl/worksheets/sheet') and name.endswith('.xml')
+        )
+        if not sheet_names:
+            raise ValidationError('No worksheet found inside the uploaded Excel (.xlsx) file.')
+
+        sheet_root = ET.fromstring(zf.read(sheet_names[0]))
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        row_count = 0
+        for row_el in sheet_root.findall('.//{*}sheetData/{*}row'):
+            cells = {}
+            max_idx = -1
+            for cell in row_el.findall('{*}c'):
+                ref = cell.attrib.get('r', '')
+                idx = _xlsx_col_index(ref) if ref else (max_idx + 1)
+                max_idx = max(max_idx, idx)
+                c_type = cell.attrib.get('t', '')
+                val = ''
+                if c_type == 'inlineStr':
+                    val = ''.join(t.text or '' for t in cell.iter() if t.tag.endswith('}t'))
+                else:
+                    v_el = cell.find('{*}v')
+                    if v_el is not None and v_el.text is not None:
+                        raw_v = v_el.text
+                        if c_type == 's' and raw_v.isdigit() and int(raw_v) < len(shared_strings):
+                            val = shared_strings[int(raw_v)]
+                        else:
+                            val = raw_v
+                cells[idx] = val
+            if max_idx >= 0:
+                writer.writerow([cells.get(i, '') for i in range(max_idx + 1)])
+                row_count += 1
+                if row_count > MAX_CSV_ROWS + 5:
+                    break
+        return buf.getvalue()
+
+
 def decode_uploaded_csv(uploaded_file):
-    """Validate uploaded CSV file extension, size, and encoding, returning decoded text."""
+    """Validate uploaded CSV or Excel (.xlsx) file extension, size, and encoding, returning CSV text."""
     filename = (getattr(uploaded_file, 'name', '') or '').strip()
-    if not filename.lower().endswith('.csv'):
-        raise ValidationError('Invalid file type. Please upload a .csv file (in Excel, choose CSV UTF-8).')
+    lower_name = filename.lower()
+    if not (lower_name.endswith('.csv') or lower_name.endswith('.xlsx')):
+        raise ValidationError('Invalid file type. Please upload a .csv or .xlsx Excel file.')
 
     size = getattr(uploaded_file, 'size', None)
     if size is not None:
         if size == 0:
-            raise ValidationError('The uploaded CSV file is empty.')
+            raise ValidationError('The uploaded file is empty.')
         if size > MAX_CSV_FILE_SIZE_BYTES:
-            raise ValidationError('The CSV file exceeds the 2 MB maximum size limit.')
+            raise ValidationError('The uploaded file exceeds the 2 MB maximum size limit.')
 
     raw_bytes = uploaded_file.read()
     if not raw_bytes:
-        raise ValidationError('The uploaded CSV file is empty.')
+        raise ValidationError('The uploaded file is empty.')
     if len(raw_bytes) > MAX_CSV_FILE_SIZE_BYTES:
-        raise ValidationError('The CSV file exceeds the 2 MB maximum size limit.')
+        raise ValidationError('The uploaded file exceeds the 2 MB maximum size limit.')
+
+    if lower_name.endswith('.xlsx'):
+        return _xlsx_bytes_to_csv_text(raw_bytes)
+
     if b'\x00' in raw_bytes:
         raise ValidationError('Invalid CSV content detected (binary file is not allowed).')
 

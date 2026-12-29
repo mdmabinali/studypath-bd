@@ -1349,8 +1349,10 @@ def extract_course_from_html(html, source_url):
     faculty_department = ''
     m_fac = re.search(r'(?:Faculty|School|Department)\s*[:\n]+\s*([^\n]{3,120})', full_text, re.I)
     if m_fac:
-        faculty_department = m_fac.group(1).strip()[:255]
-        confidence['faculty_department'] = Decimal('0.82')
+        cand_fac = re.sub(r'\s+', ' ', m_fac.group(1)).strip()[:255]
+        if is_valid_faculty_department(cand_fac):
+            faculty_department = cand_fac
+            confidence['faculty_department'] = Decimal('0.82')
 
     study_mode = ''
     m_mode = re.search(r'(?:Study mode|Delivery mode)\s*[:\n]+\s*([^\n]{3,80})', full_text, re.I)
@@ -1413,8 +1415,9 @@ def extract_course_from_html(html, source_url):
         moi_notes = structured['moi'].get('conditions', '')[:300]
         confidence['moi_policy'] = Decimal('0.85')
     if not faculty_department and structured.get('faculty_department'):
-        faculty_department = structured['faculty_department']
-        confidence['faculty_department'] = Decimal('0.84')
+        if is_valid_faculty_department(structured['faculty_department']):
+            faculty_department = structured['faculty_department']
+            confidence['faculty_department'] = Decimal('0.84')
     if structured.get('intake'):
         if not duration and structured['intake'].get('duration'):
             duration = structured['intake']['duration']
@@ -1867,6 +1870,51 @@ def cleanup_noisy_scholarships(apply=True):
     return {
         'deactivated_scholarships': len(noisy_schols),
         'cleaned_course_scholarship_details': len(noisy_courses),
+    }
+
+
+FACULTY_NOISE_RE = re.compile(
+    r'\b(?:fees?\s+and\s+scholarships?|scholarships?|tuition|skip\s+to|toggle\s+navigation|'
+    r'about\s+us|contact\s+us|our\s+donors|prizes|cookie|privacy\s+policy|login|portal|'
+    r'you\s+can\'?t\s+apply|you\s+may\s+need|you\'?ll\s+also|this\s+module|would\s+usually|'
+    r'how\s+to\s+apply|click\s+here|read\s+more|find\s+out\s+more|intensive\s+school|'
+    r'undergraduate|postgraduate|international\s+students?|course\s+overview|entry\s+requirements?)\b',
+    re.I,
+)
+
+
+def is_valid_faculty_department(value):
+    """Reject navigation links, fee/scholarship headings, and narrative sentences stored as department."""
+    text = re.sub(r'\s+', ' ', (value or '')).strip()
+    if len(text) < 3 or len(text) > 110:
+        return False
+    if FACULTY_NOISE_RE.search(text):
+        return False
+    if re.search(r'[.!?].{10,}', text):
+        return False
+    return bool(re.search(r'[A-Za-z]{3,}', text))
+
+
+def cleanup_noisy_faculty_departments(apply=True):
+    """Clear polluted non-department strings from Course.faculty_department without deleting rows."""
+    flagged = []
+    for c in (
+        Course.objects.filter(is_active=True, is_duplicate_merged=False)
+        .exclude(faculty_department='')
+        .only('id', 'university_id', 'name', 'faculty_department')
+    ):
+        if not is_valid_faculty_department(c.faculty_department):
+            flagged.append(c)
+
+    if apply and flagged:
+        with transaction.atomic():
+            for c in flagged:
+                c.faculty_department = ''
+                c.save(update_fields=['faculty_department', 'updated_at'])
+
+    return {
+        'cleaned_faculty_departments': len(flagged),
+        'examples': [{'id': c.pk, 'name': c.name, 'old_faculty': c.faculty_department} for c in flagged[:15]],
     }
 
 

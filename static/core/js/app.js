@@ -31,7 +31,6 @@ let courseSearchTimer = null;
 let uniFetchController = null;
 let courseFetchController = null;
 let autoFetchController = null;
-const uniDetailCache = new Map();
 const courseDetailCache = new Map();
 
 const get = id => document.getElementById(id);
@@ -58,8 +57,8 @@ function formatDateDMY(isoDate) {
 
 function applyCatalogPayload(payload) {
   if (!payload || typeof payload !== 'object') return;
-  uniDetailCache.clear();
   courseDetailCache.clear();
+  resetAutoSummaryCache();
   catalogPayload = payload;
   countries = payload.countries || [];
   universityData = payload.universities || [];
@@ -120,7 +119,7 @@ function uniInitials(name) {
   return String(name || '')
     .replace(/^The\s+/i, '')
     .split(/\s+/)
-    .filter(Boolean)
+    .filter(w => w && !/^(of|the|and|&)$/i.test(w))
     .map(w => w[0])
     .slice(0, 2)
     .join('')
@@ -129,7 +128,7 @@ function uniInitials(name) {
 
 function safeMediaOrHttpUrl(url) {
   const value = String(url || '').trim();
-  return /^(?:\/static\/|https?:\/\/)/i.test(value) ? value : '';
+  return /^(?:\/(?:static|media)\/|https?:\/\/)/i.test(value) ? value : '';
 }
 
 function uniLogoHtml(uni) {
@@ -138,7 +137,43 @@ function uniLogoHtml(uni) {
   if (!logo) {
     return `<div class="unilogo" aria-hidden="true">${initials}</div>`;
   }
-  return `<div class="unilogo"><img src="${escapeHtml(logo)}" alt="${escapeHtml(uni.name)} logo" width="48" height="48" loading="lazy" decoding="async" onerror="this.parentElement.textContent='${initials}'"></div>`;
+  const darkClass = uni.logo_surface === 'dark' ? ' unilogo-dark' : '';
+  return `<div class="unilogo${darkClass}"><img src="${escapeHtml(logo)}" alt="${escapeHtml(uni.name)} logo" width="48" height="48" loading="lazy" decoding="async" data-initials="${initials}" data-surface="${escapeHtml(uni.logo_surface || '')}" onload="detectLogoSurface(this)" onerror="handleLogoError(this)"></div>`;
+}
+
+function handleLogoError(img) {
+  if (!img || !img.parentElement) return;
+  const parent = img.parentElement;
+  parent.classList.remove('unilogo-dark');
+  parent.textContent = img.dataset.initials || 'U';
+}
+
+function detectLogoSurface(img) {
+  if (!img || !img.parentElement || img.dataset.surface === 'dark') return;
+  try {
+    const src = img.currentSrc || img.src || '';
+    if (!src.startsWith(window.location.origin) && !src.startsWith('/')) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = 24;
+    canvas.height = 24;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(img, 0, 0, 24, 24);
+    const data = ctx.getImageData(0, 0, 24, 24).data;
+    let visible = 0;
+    let bright = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 40) continue;
+      visible++;
+      const lum = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+      if (lum > 222) bright++;
+    }
+    if (visible > 0 && bright / visible >= 0.85) {
+      img.parentElement.classList.add('unilogo-dark');
+    }
+  } catch (e) {
+    /* Ignore cross-origin canvas restrictions. */
+  }
 }
 
 function updateProfileAccess() {
@@ -240,6 +275,14 @@ try {
 const profileLoadedPromise = loadCurrentProfile();
 
 async function go(id) {
+  if (id !== 'universityDetail') {
+    if (courseFetchController) courseFetchController.abort();
+    if (courseSearchTimer) clearTimeout(courseSearchTimer);
+  }
+  if (id !== 'universities') {
+    if (uniFetchController) uniFetchController.abort();
+    if (uniSearchTimer) clearTimeout(uniSearchTimer);
+  }
   if (id !== 'home' && id !== 'form') {
     await profileLoadedPromise;
   }
@@ -330,8 +373,8 @@ get('profileForm').addEventListener('submit', async e => {
     }
 
     profile = data.profile;
-    uniDetailCache.clear();
     courseDetailCache.clear();
+    resetAutoSummaryCache();
     if (data.catalog) {
       applyCatalogPayload(data.catalog);
     }
@@ -535,6 +578,16 @@ function debouncedUniSearch() {
   }, 250);
 }
 
+function locationLabel(...parts) {
+  const seen = new Set();
+  return parts.filter(Boolean).join(',').split(',').map(part => part.trim()).filter(part => {
+    const key = part.toLowerCase();
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).join(', ');
+}
+
 function renderUniversityCardsList(list, countryLabel) {
   get('uniList').innerHTML = list.length ? list.map(u => {
     const rankDisplay = u.qs_rank_display || (u.qs_ranking ? '#' + u.qs_ranking : '');
@@ -557,7 +610,7 @@ function renderUniversityCardsList(list, countryLabel) {
     const statusBadge = rec
       ? `<span class="${badgeClass(rec.overall_status)}">${escapeHtml(rec.status_label)}</span>`
       : '';
-    const locationText = [u.city || u.location, u.state_province].filter(Boolean).join(', ');
+    const locationText = locationLabel(u.city || u.location, u.state_province);
 
     return `
       <button class="uni" data-uni="${escapeHtml(u.id)}">
@@ -579,7 +632,7 @@ function renderUniversityCardsList(list, countryLabel) {
   }).join('') : `<div class="empty">No matching courses were found for your current profile in this destination. You can update your profile or explore another destination.<div style="margin-top:12px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><button type="button" class="pagination-btn" onclick="editProfile()">Edit profile</button><button type="button" class="pagination-btn" onclick="go('countries')">Explore destinations</button></div></div>`;
 
   document.querySelectorAll('[data-uni]').forEach(b => b.addEventListener('click', () => {
-    openUniversityDetail(b.dataset.uni);
+    openUniversityDetail(list.find(u => u.id === b.dataset.uni));
   }));
 }
 
@@ -629,43 +682,17 @@ function debouncedCourseSearch() {
   }, 220);
 }
 
-async function openUniversityDetail(uniSlug) {
+function openUniversityDetail(university) {
+  if (!university) return;
+  if (courseSearchTimer) clearTimeout(courseSearchTimer);
   coursePage = 1;
   const searchEl = get('courseSearch');
   if (searchEl) searchEl.value = '';
 
-  const cacheKey = `${studyLevel()}:${uniSlug}`;
-  const cachedDetail = uniDetailCache.get(cacheKey);
-  if (cachedDetail) {
-    currentUni = cachedDetail;
-    go('universityDetail');
-    return;
-  }
-  const fallback = universityData.find(u => u.id === uniSlug) || null;
-  if (fallback) {
-    currentUni = fallback;
-    go('universityDetail');
-  }
-  try {
-    const res = await fetch(`/api/universities/${encodeURIComponent(uniSlug)}/?include_courses=0`, {
-      credentials: 'same-origin',
-      cache: 'no-store'
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.ok && data.university) {
-        uniDetailCache.set(cacheKey, data.university);
-        currentUni = data.university;
-        if (get('universityDetail').classList.contains('active')) {
-          renderUniversity();
-        } else if (!fallback) {
-          go('universityDetail');
-        }
-      }
-    }
-  } catch (err) {
-    /* Fallback already rendered if present. */
-  }
+  // Both catalog and list responses already use _serialize_university_dict.
+  // Keep the paginated courses separate from the original catalog object.
+  currentUni = { ...university };
+  go('universityDetail');
 }
 
 async function renderUniversities() {
@@ -685,6 +712,7 @@ async function renderUniversities() {
     uniFetchController.abort();
   }
   uniFetchController = new AbortController();
+  const { signal } = uniFetchController;
 
   const params = new URLSearchParams({
     country: currentCountry || '',
@@ -697,10 +725,11 @@ async function renderUniversities() {
     const response = await fetch(`/api/universities/?${params.toString()}`, {
       credentials: 'same-origin',
       cache: 'no-store',
-      signal: uniFetchController.signal
+      signal
     });
     if (response.ok) {
       const payload = await response.json();
+      if (signal.aborted) return;
       if (payload && payload.ok && Array.isArray(payload.results)) {
         renderUniversityCardsList(payload.results, countryLabel);
         renderUniPagination(payload);
@@ -711,6 +740,7 @@ async function renderUniversities() {
     if (err && err.name === 'AbortError') return;
   }
 
+  if (signal.aborted) return;
   const fallbackList = universityData.filter(u => {
     if (u.country !== currentCountry) return false;
     const textMatch = !q
@@ -745,7 +775,9 @@ function renderUniversity() {
     ? `<a href="${escapeHtml(websiteUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(websiteUrl)} ↗</a>`
     : '';
 
-  const admissionUrl = safeHttpUrl(currentUni.admission_website || currentUni.international_page_url);
+  const admissionUrl = [currentUni.admission_website, currentUni.international_page_url]
+    .map(safeHttpUrl)
+    .find(url => url && url.replace(/\/+$/, '') !== websiteUrl.replace(/\/+$/, ''));
   const admissionHtml = admissionUrl
     ? `<a href="${escapeHtml(admissionUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(admissionUrl)} ↗</a>`
     : '';
@@ -760,9 +792,9 @@ function renderUniversity() {
     : '';
 
   const campusesList = (currentUni.campuses || [])
-    .map(cp => [cp.name, cp.city, cp.state_province].filter(Boolean).join(', '))
+    .map(cp => locationLabel(cp.name, cp.city, cp.state_province))
     .filter(Boolean);
-  const baseLocation = [currentUni.location || currentUni.city, currentUni.state_province].filter(Boolean).join(', ');
+  const baseLocation = locationLabel(currentUni.location || currentUni.city, currentUni.state_province);
   const locationDisplay = campusesList.length ? campusesList.join(' | ') : baseLocation;
 
   const recogUrl = safeHttpUrl(currentUni.recognition_source_url);
@@ -773,13 +805,13 @@ function renderUniversity() {
     : '';
 
   const uniBoxes = [
-    infoBoxHtml('1. Campus location(s)', locationDisplay ? escapeHtml(locationDisplay) : ''),
-    infoBoxHtml('2. Official website', websiteHtml),
-    infoBoxHtml('3. QS world ranking', qsHtml),
-    infoBoxHtml('4. Official international admissions', admissionHtml),
-    infoBoxHtml('5. Official application portal', applyHtml),
-    infoBoxHtml('6. Institutional recognition source', recognitionHtml),
-    infoBoxHtml('7. Last verified date', verifiedText)
+    infoBoxHtml('Campus location(s)', locationDisplay ? escapeHtml(locationDisplay) : ''),
+    infoBoxHtml('Official website', websiteHtml),
+    infoBoxHtml('QS world ranking', qsHtml),
+    infoBoxHtml('Official international admissions', admissionHtml),
+    infoBoxHtml('Official application portal', applyHtml),
+    infoBoxHtml('Institutional recognition source', recognitionHtml),
+    infoBoxHtml('Last verified date', verifiedText)
   ].filter(Boolean).join('');
 
   get('universityPanel').innerHTML = `
@@ -788,7 +820,7 @@ function renderUniversity() {
       <div>
         <div class="eyebrow">UNIVERSITY PROFILE</div>
         <h2 style="margin:10px 0 4px">${escapeHtml(currentUni.name)}${currentUni.local_name ? ` <small style="font-weight:500;color:#687895">(${escapeHtml(currentUni.local_name)})</small>` : ''}</h2>
-        <p class="secondary" style="margin:0">📍 ${escapeHtml(baseLocation ? baseLocation + ', ' + currentUni.country : currentUni.country)}</p>
+        <p class="secondary" style="margin:0">📍 ${escapeHtml(locationLabel(baseLocation, currentUni.country))}</p>
       </div>
     </div>
     ${uniBoxes ? `<div class="infogrid">${uniBoxes}</div>` : ''}
@@ -846,7 +878,7 @@ function renderCourseCardsHtml(courses) {
       groupedHtml += matchedCourses.map(renderCourseCard).join('');
     }
     if (verifyCourses.length) {
-      groupedHtml += `<div class="course-group-head is-verify">Profile incomplete / University data incomplete (${verifyCourses.length} on this page)</div>`;
+      groupedHtml += `<div class="course-group-head is-verify">More information required (${verifyCourses.length} on this page)</div>`;
       groupedHtml += verifyCourses.map(renderCourseCard).join('');
     }
     return groupedHtml;
@@ -923,6 +955,7 @@ async function renderUniversityCourses() {
     courseFetchController.abort();
   }
   courseFetchController = new AbortController();
+  const { signal } = courseFetchController;
 
   const params = new URLSearchParams({
     page: String(coursePage),
@@ -934,10 +967,11 @@ async function renderUniversityCourses() {
     const res = await fetch(`/api/universities/${encodeURIComponent(currentUni.id)}/courses/?${params.toString()}`, {
       credentials: 'same-origin',
       cache: 'no-store',
-      signal: courseFetchController.signal
+      signal
     });
     if (res.ok) {
       const payload = await res.json();
+      if (signal.aborted) return;
       if (payload && payload.ok && Array.isArray(payload.courses)) {
         currentUni.courses = payload.courses;
         for (const c of payload.courses) {
@@ -953,12 +987,19 @@ async function renderUniversityCourses() {
     if (err && err.name === 'AbortError') return;
   }
 
-  const fallbackCourses = filteredCourses(currentUni).filter(c => {
+  if (signal.aborted) return;
+  // A previously fetched page may belong to a different search.
+  const snapshot = universityData.find(u => u.id === currentUni.id);
+  const fallbackCourses = filteredCourses(snapshot || {}).filter(c => {
     if (!q) return true;
     const ql = q.toLowerCase();
     return (c.name || '').toLowerCase().includes(ql) || (c.program_code || '').toLowerCase().includes(ql);
   });
-  listEl.innerHTML = renderCourseCardsHtml(fallbackCourses);
+  listEl.innerHTML = '<div class="empty">Could not refresh courses. ' +
+    (fallbackCourses.length ? 'Showing saved results. ' : '') +
+    '<button type="button" class="pagination-btn">Try again</button></div>' +
+    (fallbackCourses.length ? renderCourseCardsHtml(fallbackCourses) : '');
+  listEl.querySelector('button').addEventListener('click', renderUniversityCourses);
   renderCoursePagination(null);
   bindCourseCardEvents();
 }
@@ -1020,7 +1061,7 @@ async function renderCourse() {
 
   const ev = c.eligibility;
   const annualFeeText = c.tuition_fee
-    ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.tuition_fee)}${c.tuition_fee_period ? ' (' + escapeHtml(c.tuition_fee_period) + ')' : ' (annual)'}${c.tuition_academic_year ? ' · Academic Year ' + escapeHtml(c.tuition_academic_year) : ''}`
+    ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.tuition_fee)}${c.tuition_fee_period ? ' (' + escapeHtml(c.tuition_fee_period) + ')' : ''}${c.tuition_academic_year ? ' · Academic Year ' + escapeHtml(c.tuition_academic_year) : ''}`
     : '';
   const totalFeeText = c.total_program_fee
     ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.total_program_fee)}`
@@ -1162,7 +1203,7 @@ async function renderCourse() {
   ]);
 
   const tuitionSection = courseSectionHtml('2. International Tuition Fee', [
-    infoBoxHtml('Annual international student tuition fee', annualFeeText),
+    infoBoxHtml('International student tuition fee', annualFeeText),
     infoBoxHtml('Total program fee (separate)', totalFeeText),
     infoBoxHtml('Additional mandatory fees', mandatoryFeesText),
     infoBoxHtml('Official fee source', tuitionLinkHtml)
@@ -1240,6 +1281,34 @@ async function renderCourse() {
   `;
 }
 
+let autoSummaryCacheKey = '';
+let autoSummaryCacheData = null;
+let autoSummaryPromise = null;
+let autoSummaryPromiseKey = '';
+
+function resetAutoSummaryCache() {
+  autoSummaryCacheKey = '';
+  autoSummaryCacheData = null;
+  autoSummaryPromise = null;
+  autoSummaryPromiseKey = '';
+}
+
+function autoProfileSignature() {
+  if (!profile) return 'anon';
+  return [
+    profile.id || '',
+    profile.updated_at || '',
+    profile.ssc_gpa || '',
+    profile.hsc_gpa || '',
+    profile.bachelor_cgpa || '',
+    profile.bachelor_passing_year || '',
+    profile.bachelor_subject_raw || '',
+    profile.ielts_overall || '',
+    profile.pte_overall || '',
+    studyLevel()
+  ].join('|');
+}
+
 async function renderAuto() {
   const stage = studyLevel() === 'masters'
     ? 'Postgraduate (Master’s) programs'
@@ -1262,28 +1331,48 @@ async function renderAuto() {
     </div>
   `;
 
-  get('autoContent').innerHTML = headerHtml + '<div class="empty">Computing your profile summary across six destinations...</div>';
-
-  if (autoFetchController) {
-    autoFetchController.abort();
-  }
-  autoFetchController = new AbortController();
-
+  const sig = autoProfileSignature();
   let summaryCountries = [];
-  try {
-    const res = await fetch('/api/recommendations/summary/', {
-      credentials: 'same-origin',
-      cache: 'no-store',
-      signal: autoFetchController.signal
-    });
-    if (res.ok) {
-      const payload = await res.json();
-      if (payload && payload.ok && Array.isArray(payload.countries)) {
-        summaryCountries = payload.countries;
+
+  if (autoSummaryCacheKey === sig && Array.isArray(autoSummaryCacheData)) {
+    summaryCountries = autoSummaryCacheData;
+  } else {
+    get('autoContent').innerHTML = headerHtml + '<div class="empty">Computing your profile summary across six destinations...</div>';
+    if (!autoSummaryPromise || autoSummaryPromiseKey !== sig) {
+      if (autoFetchController) {
+        autoFetchController.abort();
       }
+      autoFetchController = new AbortController();
+      const { signal } = autoFetchController;
+      autoSummaryPromiseKey = sig;
+      autoSummaryPromise = fetch('/api/recommendations/summary/', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal
+      })
+        .then(async res => {
+          if (!res.ok) return null;
+          const payload = await res.json();
+          if (payload && payload.ok && Array.isArray(payload.countries)) {
+            return payload.countries;
+          }
+          return null;
+        })
+        .catch(err => {
+          if (err && err.name === 'AbortError') return null;
+          return [];
+        });
     }
-  } catch (err) {
-    if (err && err.name === 'AbortError') return;
+    const fetched = await autoSummaryPromise;
+    if (sig !== autoProfileSignature()) return;
+    if (Array.isArray(fetched)) {
+      autoSummaryCacheKey = sig;
+      autoSummaryCacheData = fetched;
+      summaryCountries = fetched;
+    }
+    if (autoSummaryPromiseKey === sig) {
+      autoSummaryPromise = null;
+    }
   }
 
   get('autoContent').innerHTML = headerHtml + `
@@ -1294,11 +1383,10 @@ async function renderAuto() {
         const profileIncompleteCourses = country.profile_incomplete_courses || 0;
         const verificationCourses = country.verification_courses || 0;
         const badges = [];
-        if (eligibleCourses > 0) badges.push(`<span class="elig-badge elig-eligible">${eligibleCourses} Verified</span>`);
-        if (potentialCourses > 0) badges.push(`<span class="elig-badge elig-potentially_eligible">${potentialCourses} Potential</span>`);
-        if (profileIncompleteCourses > 0) badges.push(`<span class="elig-badge elig-profile_incomplete">${profileIncompleteCourses} Need Info</span>`);
-        if (verificationCourses > 0 && eligibleCourses === 0 && potentialCourses === 0) {
-          badges.push(`<span class="elig-badge elig-insufficient_info">${verificationCourses} Unverified Data</span>`);
+        if (eligibleCourses > 0) badges.push(`<span class="elig-badge elig-eligible">${eligibleCourses} Verified Match</span>`);
+        if (potentialCourses > 0) badges.push(`<span class="elig-badge elig-potentially_eligible">${potentialCourses} Potential Match</span>`);
+        if (profileIncompleteCourses > 0 || (verificationCourses > 0 && eligibleCourses === 0 && potentialCourses === 0)) {
+          badges.push(`<span class="elig-badge elig-insufficient_info">${profileIncompleteCourses + verificationCourses} More Info Required</span>`);
         }
         const statusSummary = badges.length ? badges.join(' ') : `<span class="tag">${country.universities_count} University(ies)</span>`;
 

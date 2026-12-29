@@ -1,5 +1,10 @@
+from functools import lru_cache
+import hashlib
 import json
+from pathlib import Path
+import re
 
+from django.conf import settings
 from django.contrib.admin.views.decorators import staff_member_required
 from django.core.cache import cache
 from django.core.paginator import Paginator
@@ -53,12 +58,68 @@ SESSION_PROFILE_KEY = 'student_profile_id'
 ALLOWED_SCREENS = {'home', 'form', 'countries'}
 PUBLIC_CATALOG_CACHE_KEY = 'studypath_public_catalog_v1'
 PUBLIC_COUNTRIES_CACHE_KEY = 'studypath_public_countries_v1'
+PUBLIC_CATALOG_VERSION_KEY = 'studypath_catalog_version_v1'
 PUBLIC_CATALOG_CACHE_TTL = 300
+PERSONALIZED_CACHE_TTL = 180
+
+
+def _get_catalog_cache_version():
+    ver = cache.get(PUBLIC_CATALOG_VERSION_KEY)
+    if ver is None:
+        ver = 1
+        cache.set(PUBLIC_CATALOG_VERSION_KEY, ver, None)
+    return ver
+
+
+def _profile_cache_token(student_profile):
+    if student_profile is None:
+        return 'anon'
+    ts = int(student_profile.updated_at.timestamp() * 1000000) if student_profile.updated_at else 0
+    return f'u{student_profile.pk}_{ts}'
 
 
 def invalidate_public_catalog_cache():
     cache.delete(PUBLIC_CATALOG_CACHE_KEY)
     cache.delete(PUBLIC_COUNTRIES_CACHE_KEY)
+    ver = cache.get(PUBLIC_CATALOG_VERSION_KEY) or 1
+    cache.set(PUBLIC_CATALOG_VERSION_KEY, int(ver) + 1, None)
+
+
+@lru_cache(maxsize=512)
+def _resolve_logo_surface(logo_url):
+    """Detect light/white-only SVG assets so UI renders a dark-neutral container without altering logos."""
+    val = (logo_url or '').strip()
+    if not val.lower().endswith('.svg') or '/logos/' not in val:
+        return 'light'
+    rel = val.split('/logos/', 1)[-1].split('?', 1)[0].strip('/\\')
+    if not rel or '..' in rel:
+        return 'light'
+    candidates = [
+        Path(settings.BASE_DIR) / 'static' / 'core' / 'logos' / rel,
+        Path(settings.STATIC_ROOT) / 'core' / 'logos' / rel if getattr(settings, 'STATIC_ROOT', None) else None,
+    ]
+    for path in candidates:
+        if path and path.exists() and path.is_file():
+            try:
+                txt = path.read_text(encoding='utf-8', errors='ignore')
+            except OSError:
+                return 'light'
+            fills = {
+                m.lower()
+                for m in re.findall(
+                    r'(?:fill|stroke)\s*[:=]\s*["\']?\s*(#[0-9a-fA-F]{3,8}|white|black|none)',
+                    txt,
+                    re.I,
+                )
+                if m.lower() != 'none'
+            }
+            light_tokens = {'#fff', '#ffffff', 'white', '#fefefe', '#fafafa', '#f8f8f8', '#f4b142'}
+            if fills and fills.issubset(light_tokens):
+                return 'dark'
+            if not fills and ('#fff' in txt.lower() or '#ffffff' in txt.lower()):
+                return 'dark'
+            return 'light'
+    return 'light'
 
 
 def _get_countries_data():
@@ -249,6 +310,7 @@ def _serialize_university_dict(u, relevant_courses, scholarships, campuses, uni_
         'city': u.city,
         'state_province': u.state_province,
         'logo_url': resolved_logo,
+        'logo_surface': _resolve_logo_surface(resolved_logo),
         'official_website': u.official_website,
         'official_domain': u.official_domain,
         'admission_website': u.admission_website,
@@ -507,6 +569,23 @@ def universities_api(request, country_slug=None):
     if target_degree not in (Course.DEGREE_BACHELORS, Course.DEGREE_MASTERS):
         target_degree = Course.DEGREE_BACHELORS
 
+    raw_key = '|'.join([
+        str(_get_catalog_cache_version()),
+        _profile_cache_token(student_profile),
+        country_param.lower(),
+        search_q.lower(),
+        match_status_filter,
+        subject_filter.lower(),
+        ranking_sort,
+        target_degree,
+        str(page_num),
+        str(page_size),
+    ])
+    uni_list_cache_key = f'studypath_unis_{hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]}'
+    cached_payload = cache.get(uni_list_cache_key)
+    if cached_payload is not None:
+        return JsonResponse(cached_payload)
+
     courses_qs = Course.objects.filter(
         is_active=True,
         is_approved=True,
@@ -624,7 +703,7 @@ def universities_api(request, country_slug=None):
         for _, u, relevant_courses, scholarships, campuses, uni_rec in page_obj.object_list
     ]
 
-    return JsonResponse({
+    payload = {
         'ok': True,
         'country': country_param,
         'study_level': target_degree,
@@ -636,7 +715,9 @@ def universities_api(request, country_slug=None):
         'has_prev': page_obj.has_previous(),
         'no_english_notice': NO_ENGLISH_NOTICE,
         'results': results,
-    })
+    }
+    cache.set(uni_list_cache_key, payload, PERSONALIZED_CACHE_TTL)
+    return JsonResponse(payload)
 
 
 @require_GET
@@ -724,6 +805,13 @@ def recommendations_summary_api(request):
     """
     student_profile = _get_session_profile(request)
     target_degree = student_profile.study_level if student_profile is not None else Course.DEGREE_BACHELORS
+    summary_cache_key = (
+        f'studypath_rec_summary_v{_get_catalog_cache_version()}_{_profile_cache_token(student_profile)}_{target_degree}'
+    )
+    cached_summary = cache.get(summary_cache_key)
+    if cached_summary is not None:
+        return JsonResponse(cached_summary)
+
     countries_list = list(Country.objects.filter(is_active=True).order_by('display_order', 'name'))
 
     courses_qs = (
@@ -812,13 +900,15 @@ def recommendations_summary_api(request):
             bucket['verification_courses'] += uni_rec['insufficient_info_count']
             bucket['requirements_not_met_courses'] += uni_rec['requirements_not_met_count']
 
-    return JsonResponse({
+    payload = {
         'ok': True,
         'study_level': target_degree,
         'no_english_notice': NO_ENGLISH_NOTICE,
         'admission_disclaimer': ADMISSION_DISCLAIMER,
         'countries': [by_country[c.pk] for c in countries_list],
-    })
+    }
+    cache.set(summary_cache_key, payload, PERSONALIZED_CACHE_TTL)
+    return JsonResponse(payload)
 
 
 @require_GET
