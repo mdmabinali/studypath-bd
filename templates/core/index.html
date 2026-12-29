@@ -271,8 +271,12 @@
     <div class="card" id="universityPanel"></div>
     <h2 class="sectiontitle">Explore courses</h2>
     <p class="secondary" style="font-size:13px">Select a course to see tuition, scholarship and application information.</p>
+    <div class="toolbar" style="margin:12px 0 6px">
+      <input aria-label="Search courses" class="search" id="courseSearch" oninput="debouncedCourseSearch()" placeholder="Search courses by title, code, or department...">
+    </div>
     <div id="courseLevelNote"></div>
     <div id="courseList"></div>
+    <div id="coursePagination"></div>
   </div>
 </section>
 

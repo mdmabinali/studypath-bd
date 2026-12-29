@@ -194,7 +194,7 @@ class UniversityAdmin(admin.ModelAdmin):
         'discover_sync_link',
         'import_courses_link',
     )
-    list_filter = ('country', 'sync_update_policy', 'auto_sync_enabled', 'last_sync_status', 'is_demo', 'is_active')
+    list_filter = ('country', 'logo_status', 'ranking_status', 'sync_update_policy', 'auto_sync_enabled', 'last_sync_status', 'is_demo', 'is_active')
     search_fields = ('name', 'campus_location', 'official_website', 'country__name')
     prepopulated_fields = {'slug': ('name',)}
     readonly_fields = ('last_sync_at', 'last_sync_status', 'created_at', 'updated_at')
@@ -207,6 +207,8 @@ class UniversityAdmin(admin.ModelAdmin):
                 'name',
                 'slug',
                 'logo_url',
+                ('logo_status', 'logo_storage_path'),
+                'logo_error',
                 'official_website',
                 'admission_website',
                 'course_catalogue_url',
@@ -236,12 +238,48 @@ class UniversityAdmin(admin.ModelAdmin):
         urls = super().get_urls()
         custom_urls = [
             path(
+                'logo-report/',
+                self.admin_site.admin_view(self.logo_report_view),
+                name='core_university_logo_report',
+            ),
+            path(
                 '<int:university_id>/discover-sync/',
                 self.admin_site.admin_view(self.discover_sync_view),
                 name='core_university_discover_sync',
             ),
         ]
         return custom_urls + urls
+
+    def logo_report_view(self, request):
+        if not self.has_view_permission(request):
+            raise PermissionDenied
+        from .services.university_discovery import OfficialDomainVerificationService
+
+        counts = OfficialDomainVerificationService.reconcile_logo_statuses()
+        country_slug = (request.GET.get('country') or '').strip()
+        status_filter = (request.GET.get('status') or '').strip()
+        qs = University.objects.filter(is_active=True).select_related('country').order_by('country__name', 'name')
+        if country_slug:
+            qs = qs.filter(country__slug=country_slug)
+        if status_filter:
+            qs = qs.filter(logo_status=status_filter)
+        else:
+            qs = qs.exclude(logo_status=University.LOGO_VERIFIED_LOCAL)
+        return TemplateResponse(
+            request,
+            'admin/core/university/logo_report.html',
+            {
+                **self.admin_site.each_context(request),
+                'title': 'University Logo Verification Report',
+                'opts': self.model._meta,
+                'counts': counts,
+                'countries': Country.objects.filter(is_active=True).order_by('display_order', 'name'),
+                'selected_country': country_slug,
+                'selected_status': status_filter,
+                'universities': qs[:200],
+                'total_matching': qs.count(),
+            },
+        )
 
     @admin.display(description='Sync Now')
     def discover_sync_link(self, obj):

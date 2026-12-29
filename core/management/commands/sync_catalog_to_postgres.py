@@ -211,15 +211,24 @@ class Command(BaseCommand):
             # 6. Courses (bulk)
             course_fields = [
                 f for f in Course._meta.fields
-                if f.name not in ('id', 'university', 'faculty', 'requirement_template', 'created_at', 'updated_at')
+                if f.name not in ('id', 'university', 'faculty', 'requirement_template', 'canonical_course', 'created_at', 'updated_at')
             ]
-            existing_courses = {}
+            by_code = {}
+            by_name_nocode = {}
+            by_name_any = {}
             for c_existing in Course.objects.all():
-                if c_existing.program_code:
-                    existing_courses[('code', (c_existing.university_id, c_existing.degree_level, c_existing.program_code.lower()))] = c_existing
-                existing_courses[('name', (c_existing.university_id, c_existing.degree_level, c_existing.name.lower()))] = c_existing
+                code_l = (c_existing.program_code or '').strip().lower()
+                name_l = (c_existing.name or '').strip().lower()
+                if code_l:
+                    by_code[(c_existing.university_id, c_existing.degree_level, code_l)] = c_existing
+                else:
+                    by_name_nocode[(c_existing.university_id, c_existing.degree_level, name_l)] = c_existing
+                by_name_any.setdefault((c_existing.university_id, c_existing.degree_level, name_l), c_existing)
 
             course_id_map = {}
+            seen_pg_ids = set()
+            seen_create_nocode = set(by_name_nocode.keys())
+            seen_create_code = set(by_code.keys())
             to_create, create_src_ids, to_update = [], [], []
             for r in fetch_rows('core_course'):
                 u_obj = uni_id_map.get(r['university_id'])
@@ -230,15 +239,37 @@ class Command(BaseCommand):
                     if f.name in r:
                         vals[f.name] = _coerce_row_value(f, r[f.name])
                 code_val = (r.get('program_code') or '').strip()
-                match = (
-                    existing_courses.get(('code', (u_obj.pk, r['degree_level'], code_val.lower())))
-                    if code_val
-                    else existing_courses.get(('name', (u_obj.pk, r['degree_level'], r['name'].lower())))
-                )
+                code_l = code_val.lower()
+                name_l = (r.get('name') or '').strip().lower()
+                match = None
+                if code_l:
+                    cand = by_code.get((u_obj.pk, r['degree_level'], code_l))
+                    if cand and cand.pk not in seen_pg_ids:
+                        match = cand
+                else:
+                    cand = by_name_nocode.get((u_obj.pk, r['degree_level'], name_l))
+                    if cand and cand.pk not in seen_pg_ids:
+                        match = cand
                 if match is None:
+                    fallback_cand = by_name_any.get((u_obj.pk, r['degree_level'], name_l))
+                    if fallback_cand and fallback_cand.pk not in seen_pg_ids:
+                        match = fallback_cand
+
+                if match is None:
+                    if code_l:
+                        ck = (u_obj.pk, r['degree_level'], code_l)
+                        if ck in seen_create_code:
+                            continue
+                        seen_create_code.add(ck)
+                    else:
+                        nk = (u_obj.pk, r['degree_level'], name_l)
+                        if nk in seen_create_nocode:
+                            continue
+                        seen_create_nocode.add(nk)
                     to_create.append(Course(**vals))
                     create_src_ids.append(r['id'])
                 else:
+                    seen_pg_ids.add(match.pk)
                     for col, v in vals.items():
                         if col != 'university':
                             setattr(match, col, v)
@@ -251,7 +282,22 @@ class Command(BaseCommand):
                     course_id_map[src_cid] = obj
             if to_update:
                 Course.objects.bulk_update(to_update, [f.name for f in course_fields], batch_size=250)
-            self.stdout.write(f'  Synced courses: {len(to_create)} created, {len(to_update)} updated.')
+
+            # Second pass: preserve deduplication canonical_course links cleanly across PG IDs
+            canon_updates = []
+            for r in fetch_rows('core_course'):
+                src_canon_id = r.get('canonical_course_id')
+                if not src_canon_id:
+                    continue
+                c_obj = course_id_map.get(r['id'])
+                canon_obj = course_id_map.get(src_canon_id)
+                if c_obj and canon_obj and c_obj.canonical_course_id != canon_obj.pk:
+                    c_obj.canonical_course = canon_obj
+                    canon_updates.append(c_obj)
+            if canon_updates:
+                Course.objects.bulk_update(canon_updates, ['canonical_course'], batch_size=250)
+
+            self.stdout.write(f'  Synced courses: {len(to_create)} created, {len(to_update)} updated ({len(canon_updates)} canonical links).')
 
             # 7. Scholarships (bulk)
             existing_schols = {(s.university_id, s.course_id, s.name) for s in Scholarship.objects.all()}

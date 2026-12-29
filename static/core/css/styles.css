@@ -739,15 +739,18 @@ button {
 }
 
 .unilogo {
-  height: 45px;
-  width: 45px;
+  height: 48px;
+  width: 48px;
+  min-width: 48px;
   background: #f1f4fd;
   border-radius: 12px;
   display: grid;
   place-items: center;
   color: #4466c9;
-  font: 800 20px Manrope;
-  flex: none;
+  font: 800 18px Manrope;
+  flex: 0 0 48px;
+  overflow: hidden;
+  border: 1px solid #e6ecf8;
 }
 
 .unirow {
@@ -1924,8 +1927,10 @@ button {
   width: 100%;
   height: 100%;
   object-fit: contain;
-  border-radius: 12px;
+  border-radius: 10px;
   background: #fff;
+  padding: 3px;
+  display: block;
 }
 
 .elig-badge {
@@ -1961,6 +1966,18 @@ button {
   background: #f5f6fa;
   color: #5b6a84;
   border: 1px solid #dde3ef;
+}
+
+.elig-profile_incomplete {
+  background: #fff8eb;
+  color: #9a5b08;
+  border: 1px solid #f4dfb6;
+}
+
+.elig-improvement_required {
+  background: #fff5f0;
+  color: #b44318;
+  border: 1px solid #f7d4c4;
 }
 
 .english-notice {
@@ -2235,6 +2252,24 @@ button {
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.course-group-head {
+  margin: 18px 0 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #f0f5ff;
+  border: 1px solid #d9e5ff;
+  color: #1f44b5;
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+}
+
+.course-group-head.is-verify {
+  background: #f6f8fc;
+  border-color: #e2e8f3;
+  color: #4a5871;
 }
 
 

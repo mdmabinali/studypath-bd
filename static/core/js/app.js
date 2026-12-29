@@ -12,7 +12,7 @@ let countries = catalogPayload.countries || [];
 let universityData = catalogPayload.universities || [];
 
 const DEFAULT_NO_ENGLISH_NOTICE =
-  'Recommendations are based on your academic profile. English language proficiency may still be required.';
+  'Recommendations are based on your academic profile. English language proficiency requirements need to be confirmed.';
 const DEFAULT_ADMISSION_DISCLAIMER = 'Final admission decisions are made by the respective university.';
 const INFO_NOT_AVAILABLE = 'Information not available. Please check the official university website.';
 const COURSE_INFO_NOT_AVAILABLE = 'Information not available from a verified official source.';
@@ -24,9 +24,15 @@ let currentCourse = null;
 let editingProfile = false;
 let uniPage = 1;
 const UNI_PAGE_SIZE = 12;
+let coursePage = 1;
+const COURSE_PAGE_SIZE = 20;
 let uniSearchTimer = null;
+let courseSearchTimer = null;
 let uniFetchController = null;
+let courseFetchController = null;
+let autoFetchController = null;
 const uniDetailCache = new Map();
+const courseDetailCache = new Map();
 
 const get = id => document.getElementById(id);
 
@@ -53,6 +59,7 @@ function formatDateDMY(isoDate) {
 function applyCatalogPayload(payload) {
   if (!payload || typeof payload !== 'object') return;
   uniDetailCache.clear();
+  courseDetailCache.clear();
   catalogPayload = payload;
   countries = payload.countries || [];
   universityData = payload.universities || [];
@@ -81,7 +88,9 @@ function levelText() {
 }
 
 function filteredCourses(uni) {
-  return (uni.courses || []).filter(c => programLevel(c) === studyLevel());
+  return (uni.courses || []).filter(
+    c => programLevel(c) === studyLevel() && (!c.eligibility || c.eligibility.is_eligible_for_display !== false)
+  );
 }
 
 function profileValid() {
@@ -101,6 +110,8 @@ function englishMissingNoticeHtml() {
 function badgeClass(status) {
   if (status === 'eligible') return 'elig-badge elig-eligible';
   if (status === 'not_eligible') return 'elig-badge elig-not_eligible';
+  if (status === 'improvement_required') return 'elig-badge elig-improvement_required';
+  if (status === 'profile_incomplete') return 'elig-badge elig-profile_incomplete';
   if (status === 'insufficient_information') return 'elig-badge elig-insufficient_information';
   return 'elig-badge elig-potentially_eligible';
 }
@@ -125,9 +136,9 @@ function uniLogoHtml(uni) {
   const logo = safeMediaOrHttpUrl(uni.logo_url);
   const initials = escapeHtml(uniInitials(uni.name));
   if (!logo) {
-    return `<div class="unilogo">${initials}</div>`;
+    return `<div class="unilogo" aria-hidden="true">${initials}</div>`;
   }
-  return `<div class="unilogo"><img src="${escapeHtml(logo)}" alt="${escapeHtml(uni.name)} logo" onerror="this.parentElement.textContent='${initials}'"></div>`;
+  return `<div class="unilogo"><img src="${escapeHtml(logo)}" alt="${escapeHtml(uni.name)} logo" width="48" height="48" loading="lazy" decoding="async" onerror="this.parentElement.textContent='${initials}'"></div>`;
 }
 
 function updateProfileAccess() {
@@ -293,7 +304,8 @@ get('profileForm').addEventListener('submit', async e => {
 
   try {
     const csrfInput = form.querySelector('input[name="csrfmiddlewaretoken"]');
-    const response = await fetch(form.action, {
+    const saveUrl = form.action + (form.action.includes('?') ? '&' : '?') + 'slim=1';
+    const response = await fetch(saveUrl, {
       method: 'POST',
       body: new FormData(form),
       credentials: 'same-origin',
@@ -319,6 +331,7 @@ get('profileForm').addEventListener('submit', async e => {
 
     profile = data.profile;
     uniDetailCache.clear();
+    courseDetailCache.clear();
     if (data.catalog) {
       applyCatalogPayload(data.catalog);
     }
@@ -531,11 +544,16 @@ function renderUniversityCardsList(list, countryLabel) {
     } else if (u.ranking_status === 'NOT_RANKED_IN_VERIFIED_EDITION') {
       rankTag = '<span class="tag">QS: Not Ranked in Edition</span>';
     }
-    const relevantCount = Number.isFinite(Number(u.relevant_courses_count))
-      ? Number(u.relevant_courses_count)
-      : filteredCourses(u).length;
-    const countLabel = `${relevantCount} Matching ${levelText()} Program(s)`;
     const rec = u.recommendation;
+    const verifiedCnt = rec ? Number(rec.verified_matches_count || 0) : 0;
+    const potentialCnt = rec ? Number(rec.potential_matches_count || 0) : 0;
+    const incompleteCnt = rec ? Number((rec.profile_incomplete_count || 0) + (rec.insufficient_info_count || 0)) : 0;
+    const totalAvail = rec ? Number(rec.total_available_count || rec.total_courses_count || 0) : (Number(u.relevant_courses_count) || filteredCourses(u).length);
+    const countTags = [];
+    if (verifiedCnt > 0) countTags.push(`<span class="tag">${verifiedCnt} Verified Match(es)</span>`);
+    if (potentialCnt > 0) countTags.push(`<span class="tag">${potentialCnt} Potential Match(es)</span>`);
+    if (incompleteCnt > 0) countTags.push(`<span class="tag">${incompleteCnt} Need Verification</span>`);
+    countTags.push(`<span class="tag">${totalAvail} ${levelText()} Total</span>`);
     const statusBadge = rec
       ? `<span class="${badgeClass(rec.overall_status)}">${escapeHtml(rec.status_label)}</span>`
       : '';
@@ -552,13 +570,13 @@ function renderUniversityCardsList(list, countryLabel) {
         </div>
         <div class="unitags">
           ${statusBadge}
-          <span class="tag">${countLabel}</span>
+          ${countTags.join('')}
           ${rankTag}
           <span class="tag">View courses ↗</span>
         </div>
       </button>
     `;
-  }).join('') : `<div class="empty">No universities with matching ${levelText()} courses found in ${escapeHtml(countryLabel)}.</div>`;
+  }).join('') : `<div class="empty">No matching courses were found for your current profile in this destination. You can update your profile or explore another destination.<div style="margin-top:12px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><button type="button" class="pagination-btn" onclick="editProfile()">Edit profile</button><button type="button" class="pagination-btn" onclick="go('countries')">Explore destinations</button></div></div>`;
 
   document.querySelectorAll('[data-uni]').forEach(b => b.addEventListener('click', () => {
     openUniversityDetail(b.dataset.uni);
@@ -603,7 +621,19 @@ function renderUniPagination(meta) {
   }
 }
 
+function debouncedCourseSearch() {
+  coursePage = 1;
+  if (courseSearchTimer) clearTimeout(courseSearchTimer);
+  courseSearchTimer = setTimeout(() => {
+    renderUniversityCourses();
+  }, 220);
+}
+
 async function openUniversityDetail(uniSlug) {
+  coursePage = 1;
+  const searchEl = get('courseSearch');
+  if (searchEl) searchEl.value = '';
+
   const cacheKey = `${studyLevel()}:${uniSlug}`;
   const cachedDetail = uniDetailCache.get(cacheKey);
   if (cachedDetail) {
@@ -617,7 +647,7 @@ async function openUniversityDetail(uniSlug) {
     go('universityDetail');
   }
   try {
-    const res = await fetch(`/api/universities/${encodeURIComponent(uniSlug)}/`, {
+    const res = await fetch(`/api/universities/${encodeURIComponent(uniSlug)}/?include_courses=0`, {
       credentials: 'same-origin',
       cache: 'no-store'
     });
@@ -743,13 +773,13 @@ function renderUniversity() {
     : '';
 
   const uniBoxes = [
-    infoBoxHtml('Campus location(s)', locationDisplay ? escapeHtml(locationDisplay) : ''),
-    infoBoxHtml('QS world ranking', qsHtml),
-    infoBoxHtml('Official website', websiteHtml),
-    infoBoxHtml('Official international admissions', admissionHtml),
-    infoBoxHtml('Official application portal', applyHtml),
-    infoBoxHtml('Institutional recognition source', recognitionHtml),
-    infoBoxHtml('Last verified date', verifiedText)
+    infoBoxHtml('1. Campus location(s)', locationDisplay ? escapeHtml(locationDisplay) : ''),
+    infoBoxHtml('2. Official website', websiteHtml),
+    infoBoxHtml('3. QS world ranking', qsHtml),
+    infoBoxHtml('4. Official international admissions', admissionHtml),
+    infoBoxHtml('5. Official application portal', applyHtml),
+    infoBoxHtml('6. Institutional recognition source', recognitionHtml),
+    infoBoxHtml('7. Last verified date', verifiedText)
   ].filter(Boolean).join('');
 
   get('universityPanel').innerHTML = `
@@ -766,16 +796,22 @@ function renderUniversity() {
   `;
 
   get('courseLevelNote').innerHTML = levelNote() + englishMissingNoticeHtml();
+  renderUniversityCourses();
+}
 
-  // Strict profile degree-level filtering: show Bachelor's only or Master's only.
-  const courses = filteredCourses(currentUni);
-  get('courseList').innerHTML = courses.length ? courses.map(c => {
+function renderCourseCardsHtml(courses) {
+  const renderCourseCard = c => {
     const ev = c.eligibility;
     const statusHtml = ev
       ? `<span class="${badgeClass(ev.overall_status)}">${escapeHtml(ev.status_label)}</span>`
       : '';
-    const subjLabel = ev && ev.subject_category_label && ev.subject_category_label !== ev.status_label
-      ? `<span class="subject-match-pill ${ev.overall_status === 'not_eligible' ? 'is-unmet' : (ev.subject_status === 'not_provided' || ev.subject_status === 'needs_verification' ? 'is-neutral' : '')}">${escapeHtml(ev.subject_category_label)}</span>`
+    const isNeutralSubj = ev && (
+      ev.subject_status === 'not_provided'
+      || ev.subject_status === 'needs_verification'
+      || ev.result_group === 'verification'
+    );
+    const subjLabel = ev && ev.subject_category_label && ev.subject_category_label !== ev.status_label && ev.subject_status !== 'unmet'
+      ? `<span class="subject-match-pill ${isNeutralSubj ? 'is-neutral' : ''}">${escapeHtml(ev.subject_category_label)}</span>`
       : '';
     const subParts = [
       c.tuition_fee ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.tuition_fee)}` : '',
@@ -796,8 +832,29 @@ function renderUniversity() {
         </div>
       </div>
     `;
-  }).join('') : `<div class="empty">No matching ${levelText()} programs available for this university.</div>`;
+  };
 
+  if (!courses.length) {
+    return `<div class="empty">No matching courses were found for your current profile in this university. You can clear your search, update your profile, or explore another destination.<div style="margin-top:12px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><button type="button" class="pagination-btn" onclick="editProfile()">Edit profile</button><button type="button" class="pagination-btn" onclick="go('countries')">Explore destinations</button></div></div>`;
+  }
+  if (profileValid()) {
+    const matchedCourses = courses.filter(c => !c.eligibility || c.eligibility.result_group === 'matched');
+    const verifyCourses = courses.filter(c => c.eligibility && c.eligibility.result_group === 'verification');
+    let groupedHtml = '';
+    if (matchedCourses.length) {
+      groupedHtml += `<div class="course-group-head">Verified &amp; potential matches (${matchedCourses.length} on this page)</div>`;
+      groupedHtml += matchedCourses.map(renderCourseCard).join('');
+    }
+    if (verifyCourses.length) {
+      groupedHtml += `<div class="course-group-head is-verify">Profile incomplete / University data incomplete (${verifyCourses.length} on this page)</div>`;
+      groupedHtml += verifyCourses.map(renderCourseCard).join('');
+    }
+    return groupedHtml;
+  }
+  return courses.map(renderCourseCard).join('');
+}
+
+function bindCourseCardEvents() {
   document.querySelectorAll('[data-course]').forEach(el => {
     const activate = () => {
       currentCourse = Number(el.dataset.course);
@@ -811,6 +868,99 @@ function renderUniversity() {
       }
     });
   });
+}
+
+function renderCoursePagination(meta) {
+  const container = get('coursePagination');
+  if (!container) return;
+  if (!meta || !meta.total_pages || meta.total_pages <= 1) {
+    container.innerHTML = meta && meta.total_count
+      ? `<div class="pagination-bar"><span class="pagination-info">Showing ${meta.total_count} ${escapeHtml(levelText())} program(s) (${meta.verified_matches_count || 0} verified, ${meta.potential_matches_count || 0} potential, ${(meta.profile_incomplete_count || 0) + (meta.insufficient_info_count || 0)} incomplete · ${meta.total_available_count || meta.total_count} total)</span></div>`
+      : '';
+    return;
+  }
+  container.innerHTML = `
+    <div class="pagination-bar" role="navigation" aria-label="Course pages">
+      <span class="pagination-info">Page ${meta.page} of ${meta.total_pages} (${meta.total_count} displayed · ${meta.verified_matches_count || 0} verified, ${meta.potential_matches_count || 0} potential, ${(meta.profile_incomplete_count || 0) + (meta.insufficient_info_count || 0)} incomplete)</span>
+      <div class="pagination-actions">
+        <button type="button" class="pagination-btn" id="coursePrevBtn" ${meta.has_prev ? '' : 'disabled'}>← Previous</button>
+        <button type="button" class="pagination-btn" id="courseNextBtn" ${meta.has_next ? '' : 'disabled'}>Next →</button>
+      </div>
+    </div>
+  `;
+  const prevBtn = get('coursePrevBtn');
+  const nextBtn = get('courseNextBtn');
+  if (prevBtn) {
+    prevBtn.addEventListener('click', () => {
+      if (meta.has_prev) {
+        coursePage = Math.max(1, meta.page - 1);
+        renderUniversityCourses();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    });
+  }
+  if (nextBtn) {
+    nextBtn.addEventListener('click', () => {
+      if (meta.has_next) {
+        coursePage = meta.page + 1;
+        renderUniversityCourses();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    });
+  }
+}
+
+async function renderUniversityCourses() {
+  if (!currentUni) return;
+  const searchEl = get('courseSearch');
+  const q = searchEl ? searchEl.value.trim() : '';
+  const listEl = get('courseList');
+  const pagEl = get('coursePagination');
+  listEl.innerHTML = `<div class="empty">Loading ${escapeHtml(levelText())} courses...</div>`;
+  if (pagEl) pagEl.innerHTML = '';
+
+  if (courseFetchController) {
+    courseFetchController.abort();
+  }
+  courseFetchController = new AbortController();
+
+  const params = new URLSearchParams({
+    page: String(coursePage),
+    page_size: String(COURSE_PAGE_SIZE),
+    q
+  });
+
+  try {
+    const res = await fetch(`/api/universities/${encodeURIComponent(currentUni.id)}/courses/?${params.toString()}`, {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: courseFetchController.signal
+    });
+    if (res.ok) {
+      const payload = await res.json();
+      if (payload && payload.ok && Array.isArray(payload.courses)) {
+        currentUni.courses = payload.courses;
+        for (const c of payload.courses) {
+          courseDetailCache.set(`${studyLevel()}:${c.id}`, c);
+        }
+        listEl.innerHTML = renderCourseCardsHtml(payload.courses);
+        renderCoursePagination(payload);
+        bindCourseCardEvents();
+        return;
+      }
+    }
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+  }
+
+  const fallbackCourses = filteredCourses(currentUni).filter(c => {
+    if (!q) return true;
+    const ql = q.toLowerCase();
+    return (c.name || '').toLowerCase().includes(ql) || (c.program_code || '').toLowerCase().includes(ql);
+  });
+  listEl.innerHTML = renderCourseCardsHtml(fallbackCourses);
+  renderCoursePagination(null);
+  bindCourseCardEvents();
 }
 
 function formatIeltsRequirement(course) {
@@ -843,9 +993,26 @@ function courseSectionHtml(title, boxesOrContent, rawMode = false) {
   `;
 }
 
-function renderCourse() {
+async function renderCourse() {
   if (!currentUni || currentCourse === null) return;
-  const c = (currentUni.courses || []).find(item => item.id === Number(currentCourse));
+  const courseId = Number(currentCourse);
+  const cacheKey = `${studyLevel()}:${courseId}`;
+  let c = (currentUni.courses || []).find(item => item.id === courseId) || courseDetailCache.get(cacheKey);
+  if (!c) {
+    get('coursePanel').innerHTML = '<div class="empty">Loading verified course details...</div>';
+    try {
+      const res = await fetch(`/api/courses/${courseId}/`, { credentials: 'same-origin', cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok && data.course) {
+          c = data.course;
+          courseDetailCache.set(cacheKey, c);
+        }
+      }
+    } catch (err) {
+      /* Ignore transient error; fallback below */
+    }
+  }
   if (!c || programLevel(c) !== studyLevel()) {
     go('universityDetail');
     return;
@@ -943,6 +1110,19 @@ function renderCourse() {
       ? `<div style="margin-top:6px"><span class="subject-match-pill ${ev.overall_status === 'not_eligible' ? 'is-unmet' : (ev.subject_status === 'not_provided' || ev.subject_status === 'needs_verification' ? 'is-neutral' : '')}">${escapeHtml(ev.subject_category_label)}</span></div>`
       : '';
 
+    const passedList = (ev.matched_requirements || []).length
+      ? `<li><strong>Criteria passed:</strong> ${escapeHtml(ev.matched_requirements.join(', '))}</li>`
+      : '';
+    const failedList = (ev.unmet_requirements || []).length
+      ? `<li><strong>Below minimum:</strong> ${escapeHtml(ev.unmet_requirements.join(', '))}</li>`
+      : '';
+    const missingList = (ev.missing_requirements || []).length
+      ? `<li><strong>Information missing / needs verification:</strong> ${escapeHtml(ev.missing_requirements.join(', '))}</li>`
+      : '';
+    const breakdownHtml = (passedList || failedList || missingList)
+      ? `<ul class="elig-reasons" style="margin-top:6px">${passedList}${failedList}${missingList}</ul>`
+      : '';
+
     eligibilityHtml = `
       <div class="elig-panel">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
@@ -951,7 +1131,8 @@ function renderCourse() {
         </div>
         ${subjCategoryHtml}
         <p style="margin:8px 0 4px;font-size:13px;color:#21375f">${escapeHtml(ev.summary)}</p>
-        ${(ev.reasons || []).length ? `<div style="margin:8px 0 2px;font-size:12px;font-weight:700;color:#31466d">Why this course matches your profile:</div><ul class="elig-reasons">${ev.reasons.map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>` : ''}
+        ${breakdownHtml}
+        ${(ev.reasons || []).length ? `<div style="margin:8px 0 2px;font-size:12px;font-weight:700;color:#31466d">Assessment breakdown:</div><ul class="elig-reasons">${ev.reasons.map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>` : ''}
         ${compareRows}
         ${evSourceHtml}
         <p style="margin:10px 0 0;font-size:12px;color:#4f6180"><strong>Scholarship Eligibility (Evaluated Separately):</strong> ${escapeHtml(ev.scholarship_status)} — ${escapeHtml(ev.scholarship_note)}</p>
@@ -971,7 +1152,7 @@ function renderCourse() {
             ? `${escapeHtml(c.min_gpa_cgpa)}${c.grading_scale ? ' (' + escapeHtml(c.grading_scale) + ')' : ''}`
             : ''));
 
-  const overviewSection = courseSectionHtml('1. Course Overview', [
+  const overviewSection = courseSectionHtml('1. Course Overview, Department & Campus', [
     infoBoxHtml('Degree level', escapeHtml(c.degree_label || levelText())),
     infoBoxHtml('Official course code', c.program_code ? escapeHtml(c.program_code) : ''),
     infoBoxHtml('Faculty / Department', c.faculty_department ? escapeHtml(c.faculty_department) : ''),
@@ -980,14 +1161,14 @@ function renderCourse() {
     infoBoxHtml('Course description', c.course_overview ? escapeHtml(c.course_overview) : '', true)
   ]);
 
-  const tuitionSection = courseSectionHtml('2. Annual Tuition Fee', [
+  const tuitionSection = courseSectionHtml('2. International Tuition Fee', [
     infoBoxHtml('Annual international student tuition fee', annualFeeText),
     infoBoxHtml('Total program fee (separate)', totalFeeText),
     infoBoxHtml('Additional mandatory fees', mandatoryFeesText),
     infoBoxHtml('Official fee source', tuitionLinkHtml)
   ]);
 
-  const scholarshipSection = courseSectionHtml('3. Scholarships', scholarshipItemsHtml, true);
+  const scholarshipSection = courseSectionHtml('3. Scholarship Details', scholarshipItemsHtml, true);
 
   const acadBoxes = [
     minResultText || c.academic_background_requirements || c.subject_prerequisites || c.additional_requirements
@@ -1001,7 +1182,7 @@ function renderCourse() {
   const academicSection = courseSectionHtml('4. Academic Eligibility', acadBoxes);
 
   const ieltsSection = ieltsFormatted
-    ? courseSectionHtml('5. IELTS Requirement', [
+    ? courseSectionHtml('5. IELTS Requirements', [
         infoBoxHtml('IELTS overall & individual bands', ieltsFormatted),
         infoBoxHtml('Accepted IELTS test type', c.ielts_test_type ? escapeHtml(c.ielts_test_type) : ''),
         infoBoxHtml('Official source link', engSourceHtml, true)
@@ -1009,28 +1190,32 @@ function renderCourse() {
     : '';
 
   const pteSection = pteFormatted
-    ? courseSectionHtml('6. PTE Requirement', [
+    ? courseSectionHtml('6. PTE Requirements', [
         infoBoxHtml('PTE Academic overall & component requirements', pteFormatted),
         infoBoxHtml('Official source link', engSourceHtml)
       ])
     : '';
 
   const moiSection = hasVerifiedMoi
-    ? courseSectionHtml('7. MOI — Medium of Instruction', [
+    ? courseSectionHtml('Medium of Instruction (MOI) Policy', [
         infoBoxHtml('MOI policy & verification', moiHtml, true)
       ])
     : '';
 
   const durationModeText = [c.duration, c.study_mode].filter(Boolean).map(escapeHtml).join(' · ');
-  const intakeSection = courseSectionHtml('8. Intake and Duration', [
+  const intakeSection = courseSectionHtml('7. Duration, Intake and Deadlines', [
     infoBoxHtml('Available intakes', c.intake ? escapeHtml(c.intake) : ''),
     infoBoxHtml('Course duration & study mode', durationModeText),
     infoBoxHtml('Application opening date', c.application_opening_date ? escapeHtml(c.application_opening_date) : ''),
     infoBoxHtml('Application deadline', c.application_deadline ? escapeHtml(c.application_deadline) : '')
   ]);
 
-  const sourcesBody = (verifiedDisplay ? `<p class="secondary" style="font-size:12.5px;margin-bottom:8px"><strong>Last Verified:</strong> ${escapeHtml(verifiedDisplay)}</p>` : '') + sourceChipsHtml;
-  const sourcesSection = courseSectionHtml('9. Official Source and Verification Links', sourcesBody, true);
+  const sourcesSection = courseSectionHtml('8. Official Course, Admission, Fee and Application Links', sourceChipsHtml, true);
+  const verifiedSection = courseSectionHtml(
+    '9. Last Verified Date',
+    `<p class="secondary" style="font-size:13px;margin:0">${verifiedDisplay ? 'Last verified on ' + escapeHtml(verifiedDisplay) : 'Not yet verified from an official course source.'}</p>`,
+    true
+  );
 
   get('coursePanel').innerHTML = `
     <div class="eyebrow">${escapeHtml(levelText().toUpperCase())} COURSE OVERVIEW</div>
@@ -1048,13 +1233,14 @@ function renderCourse() {
     ${moiSection}
     ${intakeSection}
     ${sourcesSection}
+    ${verifiedSection}
 
     <div class="disclaimer" style="margin-top:18px">${escapeHtml(DEFAULT_ADMISSION_DISCLAIMER)} Always verify final details directly on the official university website.</div>
     <button class="primary" style="margin-top:20px" onclick="go('countries')">Explore other opportunities ↗</button>
   `;
 }
 
-function renderAuto() {
+async function renderAuto() {
   const stage = studyLevel() === 'masters'
     ? 'Postgraduate (Master’s) programs'
     : 'Undergraduate (Bachelor’s) programs';
@@ -1065,7 +1251,7 @@ function renderAuto() {
     ? ` · Major: ${escapeHtml(profile.bachelor_subject_normalized || profile.bachelor_subject_raw)}`
     : '';
 
-  get('autoContent').innerHTML = `
+  const headerHtml = `
     <div class="card" style="padding:24px;margin:0 0 24px">
       <div class="eyebrow">YOUR PROFILE SUMMARY</div>
       <h3 style="font-size:21px;margin:16px 0 6px">${escapeHtml((profile && profile.name) || 'Student')}</h3>
@@ -1074,23 +1260,47 @@ function renderAuto() {
       ${englishMissingNoticeHtml()}
       <div class="disclaimer">${escapeHtml(DEFAULT_ADMISSION_DISCLAIMER)}</div>
     </div>
+  `;
+
+  get('autoContent').innerHTML = headerHtml + '<div class="empty">Computing your profile summary across six destinations...</div>';
+
+  if (autoFetchController) {
+    autoFetchController.abort();
+  }
+  autoFetchController = new AbortController();
+
+  let summaryCountries = [];
+  try {
+    const res = await fetch('/api/recommendations/summary/', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: autoFetchController.signal
+    });
+    if (res.ok) {
+      const payload = await res.json();
+      if (payload && payload.ok && Array.isArray(payload.countries)) {
+        summaryCountries = payload.countries;
+      }
+    }
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+  }
+
+  get('autoContent').innerHTML = headerHtml + `
     <div class="list">
-      ${countries.map(country => {
-        const countryUnis = universityData.filter(u => u.country === country.id && filteredCourses(u).length > 0);
-        const totalCourses = countryUnis.reduce((total, u) => total + filteredCourses(u).length, 0);
-        const eligibleCourses = countryUnis.reduce(
-          (total, u) => total + filteredCourses(u).filter(c => c.eligibility && c.eligibility.overall_status === 'eligible').length,
-          0
-        );
-        const potentialCourses = countryUnis.reduce(
-          (total, u) => total + filteredCourses(u).filter(c => c.eligibility && c.eligibility.overall_status === 'potentially_eligible').length,
-          0
-        );
-        const statusSummary = eligibleCourses > 0
-          ? `<span class="elig-badge elig-eligible">${eligibleCourses} Eligible</span>`
-          : (potentialCourses > 0
-              ? `<span class="elig-badge elig-potentially_eligible">${potentialCourses} Potentially Eligible</span>`
-              : `<span class="tag">${countryUnis.length} University(ies)</span>`);
+      ${summaryCountries.map(country => {
+        const eligibleCourses = country.eligible_courses || 0;
+        const potentialCourses = country.potential_courses || 0;
+        const profileIncompleteCourses = country.profile_incomplete_courses || 0;
+        const verificationCourses = country.verification_courses || 0;
+        const badges = [];
+        if (eligibleCourses > 0) badges.push(`<span class="elig-badge elig-eligible">${eligibleCourses} Verified</span>`);
+        if (potentialCourses > 0) badges.push(`<span class="elig-badge elig-potentially_eligible">${potentialCourses} Potential</span>`);
+        if (profileIncompleteCourses > 0) badges.push(`<span class="elig-badge elig-profile_incomplete">${profileIncompleteCourses} Need Info</span>`);
+        if (verificationCourses > 0 && eligibleCourses === 0 && potentialCourses === 0) {
+          badges.push(`<span class="elig-badge elig-insufficient_info">${verificationCourses} Unverified Data</span>`);
+        }
+        const statusSummary = badges.length ? badges.join(' ') : `<span class="tag">${country.universities_count} University(ies)</span>`;
 
         return `
           <button class="uni" data-auto-country="${escapeHtml(country.id)}">
@@ -1098,7 +1308,7 @@ function renderAuto() {
               ${countryFlagHtml(country)}
               <div>
                 <h3>${escapeHtml(country.id)}</h3>
-                <p>${totalCourses} ${levelText()} program(s) across ${countryUnis.length} university(ies)</p>
+                <p>${country.total_courses} ${levelText()} program(s) across ${country.universities_count} university(ies)</p>
               </div>
             </div>
             <div class="unitags">
@@ -1114,6 +1324,7 @@ function renderAuto() {
   document.querySelectorAll('[data-auto-country]').forEach(x => x.addEventListener('click', () => {
     currentCountry = x.dataset.autoCountry;
     get('uniSearch').value = '';
+    uniPage = 1;
     go('universities');
   }));
 }

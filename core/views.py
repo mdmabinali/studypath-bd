@@ -15,10 +15,12 @@ from .eligibility import (
     ADMISSION_DISCLAIMER,
     NO_ENGLISH_NOTICE,
     STATUS_ELIGIBLE,
+    STATUS_IMPROVEMENT_REQUIRED,
     STATUS_INSUFFICIENT_INFO,
     STATUS_NOT_ELIGIBLE,
     STATUS_POTENTIALLY_ELIGIBLE,
     STATUS_PRIORITY,
+    STATUS_PROFILE_INCOMPLETE,
     UniversityMatchingService,
     persist_profile_eligibility_results,
 )
@@ -31,6 +33,7 @@ from .models import (
     Course,
     CrawlQueueTask,
     DiscoveryJob,
+    EnglishRequirement,
     Scholarship,
     SourceCheckLog,
     SourceSyncRun,
@@ -42,13 +45,47 @@ from .models import (
     FieldProvenance,
 )
 from .qs_rankings import sync_qs_rankings
+from .services.course_deduplication import deduplicate_courses_in_memory
 from .services.subject_taxonomy import get_subject_suggestions
 from .services.university_discovery import UniversityDataCollector, UniversityDiscoveryService
 
 SESSION_PROFILE_KEY = 'student_profile_id'
 ALLOWED_SCREENS = {'home', 'form', 'countries'}
 PUBLIC_CATALOG_CACHE_KEY = 'studypath_public_catalog_v1'
+PUBLIC_COUNTRIES_CACHE_KEY = 'studypath_public_countries_v1'
 PUBLIC_CATALOG_CACHE_TTL = 300
+
+
+def invalidate_public_catalog_cache():
+    cache.delete(PUBLIC_CATALOG_CACHE_KEY)
+    cache.delete(PUBLIC_COUNTRIES_CACHE_KEY)
+
+
+def _get_countries_data():
+    cached = cache.get(PUBLIC_COUNTRIES_CACHE_KEY)
+    if cached is not None:
+        return cached
+    data = [
+        {
+            'id': c.name,
+            'slug': c.slug,
+            'label': c.short_label,
+            'flag': c.flag_emoji,
+            'flag_url': _country_flag_url(c),
+        }
+        for c in Country.objects.filter(is_active=True).order_by('display_order', 'name')
+    ]
+    cache.set(PUBLIC_COUNTRIES_CACHE_KEY, data, PUBLIC_CATALOG_CACHE_TTL)
+    return data
+
+
+def _build_slim_catalog_shell():
+    return {
+        'countries': _get_countries_data(),
+        'universities': [],
+        'no_english_notice': NO_ENGLISH_NOTICE,
+        'admission_disclaimer': ADMISSION_DISCLAIMER,
+    }
 
 
 def _get_session_profile(request):
@@ -230,6 +267,12 @@ def _serialize_university_dict(u, relevant_courses, scholarships, campuses, uni_
         'verification_status': u.verification_status,
         'is_demo': u.is_demo,
         'relevant_courses_count': len(relevant_courses),
+        'total_available_count': uni_rec.get('total_available_count', len(relevant_courses)) if uni_rec else len(relevant_courses),
+        'verified_matches_count': uni_rec.get('verified_matches_count', 0) if uni_rec else 0,
+        'potential_matches_count': uni_rec.get('potential_matches_count', 0) if uni_rec else 0,
+        'profile_incomplete_count': uni_rec.get('profile_incomplete_count', 0) if uni_rec else 0,
+        'requirements_not_met_count': uni_rec.get('requirements_not_met_count', 0) if uni_rec else 0,
+        'insufficient_info_count': uni_rec.get('insufficient_info_count', 0) if uni_rec else 0,
         'campuses': [
             {
                 'name': camp.name,
@@ -244,8 +287,16 @@ def _serialize_university_dict(u, relevant_courses, scholarships, campuses, uni_
             'overall_status': uni_rec['overall_status'],
             'match_status': uni_rec.get('match_status', ''),
             'status_label': uni_rec['status_label'],
+            'total_available_count': uni_rec.get('total_available_count', len(relevant_courses)),
+            'verified_matches_count': uni_rec.get('verified_matches_count', 0),
+            'potential_matches_count': uni_rec.get('potential_matches_count', 0),
+            'profile_incomplete_count': uni_rec.get('profile_incomplete_count', 0),
+            'requirements_not_met_count': uni_rec.get('requirements_not_met_count', 0),
+            'insufficient_info_count': uni_rec.get('insufficient_info_count', 0),
             'priority_courses_count': uni_rec['priority_courses_count'],
-            'matching_courses_count': uni_rec.get('matching_courses_count', uni_rec['total_courses_count']),
+            'matching_courses_count': uni_rec.get('matching_courses_count', 0),
+            'matched_courses_count': uni_rec.get('matched_courses_count', 0),
+            'verification_courses_count': uni_rec.get('verification_courses_count', 0),
             'total_courses_count': uni_rec['total_courses_count'],
             'eligible_count': uni_rec['eligible_count'],
             'potentially_eligible_count': uni_rec['potentially_eligible_count'],
@@ -258,6 +309,7 @@ def _serialize_university_dict(u, relevant_courses, scholarships, campuses, uni_
         if course_evals:
             ordered_courses.sort(
                 key=lambda c: (
+                    0 if course_evals.get(c.pk, {}).get('result_group') == 'matched' else 1,
                     STATUS_PRIORITY.get(course_evals.get(c.pk, {}).get('overall_status'), 9),
                     -(course_evals.get(c.pk, {}).get('subject_score', 0)),
                     c.name.lower(),
@@ -287,7 +339,7 @@ def _build_catalog_payload(student_profile=None, persist_eligibility=False, only
 
     countries_qs = Country.objects.filter(is_active=True)
     target_degree = student_profile.study_level if student_profile is not None else None
-    courses_qs = Course.objects.filter(is_active=True, is_approved=True)
+    courses_qs = Course.objects.filter(is_active=True, is_approved=True, is_duplicate_merged=False)
     if target_degree is not None:
         courses_qs = courses_qs.filter(degree_level=target_degree)
     courses_qs = courses_qs.prefetch_related(
@@ -315,13 +367,23 @@ def _build_catalog_payload(student_profile=None, persist_eligibility=False, only
     )
     universities_qs = University.objects.filter(is_active=True, country__is_active=True)
     if only_with_courses:
-        course_q = Q(courses__is_active=True, courses__is_approved=True)
+        course_q = Q(courses__is_active=True, courses__is_approved=True, courses__is_duplicate_merged=False)
         if target_degree is not None:
             course_q &= Q(courses__degree_level=target_degree)
         universities_qs = universities_qs.filter(course_q).distinct()
     universities_qs = (
         universities_qs.select_related('country')
-        .prefetch_related(active_courses_prefetch, active_scholarships_prefetch, campuses_prefetch, 'aliases')
+        .prefetch_related(
+            active_courses_prefetch,
+            active_scholarships_prefetch,
+            campuses_prefetch,
+            Prefetch(
+                'english_requirements',
+                queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
+                to_attr='prefetched_english_requirements',
+            ),
+            'aliases',
+        )
         .order_by('name')
     )
 
@@ -354,16 +416,23 @@ def _build_catalog_payload(student_profile=None, persist_eligibility=False, only
             if student_profile is not None
             else None
         )
+        retained_courses = (
+            uni_rec['retained_courses']
+            if uni_rec is not None
+            else deduplicate_courses_in_memory(relevant_courses)
+        )
+        if student_profile is not None and only_with_courses and not retained_courses:
+            continue
         course_evals = uni_rec['course_evaluations'] if uni_rec else {}
 
         if student_profile is not None:
-            for c in relevant_courses:
+            for c in retained_courses:
                 if c.pk in course_evals:
                     evaluated_pairs.append((c, course_evals[c.pk]))
 
         uni_dict = _serialize_university_dict(
             u,
-            relevant_courses=relevant_courses,
+            relevant_courses=retained_courses,
             scholarships=scholarships,
             campuses=campuses,
             uni_rec=uni_rec,
@@ -390,7 +459,7 @@ def _build_catalog_payload(student_profile=None, persist_eligibility=False, only
 
 @never_cache
 def home(request):
-    """Render the StudyPath BD interface with the session profile and initial catalog."""
+    """Render StudyPath BD with the session profile and lightweight country metadata (no bulk catalog dump)."""
     student_profile = _get_session_profile(request)
     form = StudentProfileForm(instance=student_profile)
     active_screen = request.session.pop('active_screen', 'home')
@@ -404,10 +473,7 @@ def home(request):
             'student_profile': student_profile,
             'active_screen': active_screen,
             'subject_suggestions': get_subject_suggestions('', limit=80),
-            'catalog_data': _build_catalog_payload(
-                student_profile=student_profile,
-                only_with_courses=True,
-            ),
+            'catalog_data': _build_slim_catalog_shell(),
         },
     )
 
@@ -444,6 +510,7 @@ def universities_api(request, country_slug=None):
     courses_qs = Course.objects.filter(
         is_active=True,
         is_approved=True,
+        is_duplicate_merged=False,
         degree_level=target_degree,
     )
     if subject_filter:
@@ -463,6 +530,7 @@ def universities_api(request, country_slug=None):
         country__is_active=True,
         courses__is_active=True,
         courses__is_approved=True,
+        courses__is_duplicate_merged=False,
         courses__degree_level=target_degree,
     ).distinct()
     if country_param:
@@ -493,6 +561,11 @@ def universities_api(request, country_slug=None):
                 queryset=Campus.objects.order_by('-is_main', 'name'),
                 to_attr='all_campuses',
             ),
+            Prefetch(
+                'english_requirements',
+                queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
+                to_attr='prefetched_english_requirements',
+            ),
             'aliases',
         )
         .order_by('name')
@@ -517,14 +590,13 @@ def universities_api(request, country_slug=None):
             if student_profile is not None
             else None
         )
-        if student_profile is not None and uni_rec and match_status_filter != 'all':
-            # Exclude universities where every relevant course has unmet requirements (0 matching/conditional/insufficient)
-            evals = uni_rec['course_evaluations'].values()
-            if not any(
-                ev['overall_status'] in (STATUS_ELIGIBLE, STATUS_POTENTIALLY_ELIGIBLE, STATUS_INSUFFICIENT_INFO)
-                for ev in evals
-            ):
-                continue
+        retained_courses = (
+            uni_rec['retained_courses']
+            if uni_rec is not None
+            else deduplicate_courses_in_memory(relevant_courses)
+        )
+        if not retained_courses:
+            continue
 
         if match_status_filter and match_status_filter != 'all' and uni_rec:
             if uni_rec['overall_status'] != match_status_filter and uni_rec.get('match_status') != match_status_filter:
@@ -534,7 +606,7 @@ def universities_api(request, country_slug=None):
             sort_key = (u.qs_ranking if u.qs_ranking is not None else 999999, u.name.lower())
         else:
             sort_key = uni_rec['sort_key'] if uni_rec else (0, 0, 0, 0, u.qs_ranking or 999999, u.name.lower())
-        ranked_items.append((sort_key, u, relevant_courses, scholarships, campuses, uni_rec))
+        ranked_items.append((sort_key, u, retained_courses, scholarships, campuses, uni_rec))
 
     ranked_items.sort(key=lambda row: row[0])
     paginator = Paginator(ranked_items, page_size)
@@ -573,7 +645,7 @@ def university_detail_api(request, slug):
     """Return full details and profile-filtered courses for one University on demand."""
     student_profile = _get_session_profile(request)
     target_degree = student_profile.study_level if student_profile is not None else None
-    courses_qs = Course.objects.filter(is_active=True, is_approved=True)
+    courses_qs = Course.objects.filter(is_active=True, is_approved=True, is_duplicate_merged=False)
     if target_degree is not None:
         courses_qs = courses_qs.filter(degree_level=target_degree)
     courses_qs = courses_qs.prefetch_related(
@@ -597,6 +669,11 @@ def university_detail_api(request, slug):
                 queryset=Campus.objects.order_by('-is_main', 'name'),
                 to_attr='all_campuses',
             ),
+            Prefetch(
+                'english_requirements',
+                queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
+                to_attr='prefetched_english_requirements',
+            ),
             'aliases',
         ),
         slug=slug,
@@ -617,18 +694,130 @@ def university_detail_api(request, slug):
         if student_profile is not None
         else None
     )
+    retained_courses = (
+        uni_rec['retained_courses']
+        if uni_rec is not None
+        else deduplicate_courses_in_memory(relevant_courses)
+    )
+    include_courses = request.GET.get('include_courses', '1') != '0'
     return JsonResponse({
         'ok': True,
         'university': _serialize_university_dict(
             uni,
-            relevant_courses=relevant_courses,
+            relevant_courses=retained_courses,
             scholarships=scholarships,
             campuses=campuses,
             uni_rec=uni_rec,
-            include_courses=True,
+            include_courses=include_courses,
         ),
         'no_english_notice': NO_ENGLISH_NOTICE,
         'admission_disclaimer': ADMISSION_DISCLAIMER,
+    })
+
+
+@require_GET
+@never_cache
+def recommendations_summary_api(request):
+    """
+    Lightweight country-wise summary for Screen 8 ('Find your course automatically')
+    without serializing thousands of individual course objects over the network.
+    """
+    student_profile = _get_session_profile(request)
+    target_degree = student_profile.study_level if student_profile is not None else Course.DEGREE_BACHELORS
+    countries_list = list(Country.objects.filter(is_active=True).order_by('display_order', 'name'))
+
+    courses_qs = (
+        Course.objects.filter(
+            is_active=True,
+            is_approved=True,
+            is_duplicate_merged=False,
+            degree_level=target_degree,
+        )
+        .prefetch_related(
+            Prefetch(
+                'academic_requirements',
+                queryset=AcademicRequirement.objects.all(),
+                to_attr='prefetched_academic_requirements',
+            )
+        )
+    )
+    unis_qs = (
+        University.objects.filter(
+            is_active=True,
+            country__is_active=True,
+            courses__is_active=True,
+            courses__is_approved=True,
+            courses__is_duplicate_merged=False,
+            courses__degree_level=target_degree,
+        )
+        .distinct()
+        .select_related('country')
+        .prefetch_related(
+            Prefetch('courses', queryset=courses_qs, to_attr='active_courses'),
+            Prefetch(
+                'scholarships',
+                queryset=Scholarship.objects.filter(is_active=True),
+                to_attr='active_scholarships',
+            ),
+            Prefetch(
+                'english_requirements',
+                queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
+                to_attr='prefetched_english_requirements',
+            ),
+        )
+    )
+
+    by_country = {
+        c.pk: {
+            'id': c.name,
+            'slug': c.slug,
+            'label': c.short_label,
+            'flag': c.flag_emoji,
+            'flag_url': _country_flag_url(c),
+            'universities_count': 0,
+            'total_courses': 0,
+            'eligible_courses': 0,
+            'potential_courses': 0,
+            'profile_incomplete_courses': 0,
+            'verification_courses': 0,
+            'requirements_not_met_courses': 0,
+        }
+        for c in countries_list
+    }
+
+    for u in unis_qs:
+        bucket = by_country.get(u.country_id)
+        if bucket is None:
+            continue
+        courses = getattr(u, 'active_courses', [])
+        if not courses:
+            continue
+        for c in courses:
+            c.university = u
+        schols = getattr(u, 'active_scholarships', [])
+        if student_profile is not None:
+            uni_rec = UniversityMatchingService.match_university(student_profile, u, courses, scholarships=schols)
+            retained = uni_rec['retained_courses']
+        else:
+            uni_rec = None
+            retained = deduplicate_courses_in_memory(courses)
+        if not retained:
+            continue
+        bucket['universities_count'] += 1
+        bucket['total_courses'] += len(retained)
+        if uni_rec is not None:
+            bucket['eligible_courses'] += uni_rec['verified_matches_count']
+            bucket['potential_courses'] += uni_rec['potential_matches_count']
+            bucket['profile_incomplete_courses'] += uni_rec['profile_incomplete_count']
+            bucket['verification_courses'] += uni_rec['insufficient_info_count']
+            bucket['requirements_not_met_courses'] += uni_rec['requirements_not_met_count']
+
+    return JsonResponse({
+        'ok': True,
+        'study_level': target_degree,
+        'no_english_notice': NO_ENGLISH_NOTICE,
+        'admission_disclaimer': ADMISSION_DISCLAIMER,
+        'countries': [by_country[c.pk] for c in countries_list],
     })
 
 
@@ -669,18 +858,22 @@ def save_profile(request):
         saved_profile = form.save()
         request.session[SESSION_PROFILE_KEY] = saved_profile.pk
         request.session.modified = True
+        slim_mode = request.GET.get('slim') == '1'
         if is_ajax:
-            return JsonResponse({
+            payload = {
                 'ok': True,
                 'profile': _serialize_profile(saved_profile),
-                'catalog': _build_catalog_payload(
+                'redirect_screen': 'countries',
+            }
+            if not slim_mode:
+                payload['catalog'] = _build_catalog_payload(
                     student_profile=saved_profile,
                     persist_eligibility=True,
                     only_with_courses=True,
-                ),
-                'redirect_screen': 'countries',
-            })
-        _build_catalog_payload(student_profile=saved_profile, persist_eligibility=True, only_with_courses=True)
+                )
+            return JsonResponse(payload)
+        if not slim_mode:
+            _build_catalog_payload(student_profile=saved_profile, persist_eligibility=True, only_with_courses=True)
         request.session['active_screen'] = 'countries'
         return redirect('core:home')
 
@@ -701,10 +894,7 @@ def save_profile(request):
             'student_profile': existing_profile,
             'active_screen': 'form',
             'subject_suggestions': get_subject_suggestions('', limit=80),
-            'catalog_data': _build_catalog_payload(
-                student_profile=existing_profile,
-                only_with_courses=True,
-            ),
+            'catalog_data': _build_slim_catalog_shell(),
         },
         status=400,
     )
@@ -768,10 +958,14 @@ def api_subjects_suggest(request):
 @require_GET
 @never_cache
 def api_countries(request):
-    """Return active countries with verified university and coverage counts."""
+    """Return active countries with verified university and coverage counts in two batched queries."""
+    cov_by_country = {
+        cov.country_id: cov
+        for cov in CountryDiscoveryCoverage.objects.filter(country__is_active=True)
+    }
     rows = []
     for c in Country.objects.filter(is_active=True).order_by('display_order', 'name'):
-        cov = CountryDiscoveryCoverage.objects.filter(country=c).first()
+        cov = cov_by_country.get(c.pk)
         rows.append({
             'id': c.name,
             'slug': c.slug,
@@ -814,35 +1008,108 @@ def api_country_coverage(request, country_slug):
 @require_GET
 @never_cache
 def university_courses_api(request, slug):
-    """Return paginated, strict degree-level matched courses for one University."""
+    """Return paginated, searchable, strict degree-level matched courses for one University."""
     student_profile = _get_session_profile(request)
     target_degree = student_profile.study_level if student_profile is not None else None
-    uni = get_object_or_404(University, slug=slug, is_active=True, country__is_active=True)
-    courses_qs = Course.objects.filter(university=uni, is_active=True, is_approved=True)
+    search_q = (request.GET.get('q') or request.GET.get('search') or '').strip()
+    uni = get_object_or_404(
+        University.objects.select_related('country').prefetch_related(
+            Prefetch(
+                'english_requirements',
+                queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
+                to_attr='prefetched_english_requirements',
+            )
+        ),
+        slug=slug,
+        is_active=True,
+        country__is_active=True,
+    )
+    courses_qs = (
+        Course.objects.filter(
+            university=uni,
+            is_active=True,
+            is_approved=True,
+            is_duplicate_merged=False,
+        )
+        .select_related('university')
+        .prefetch_related(
+            Prefetch(
+                'academic_requirements',
+                queryset=AcademicRequirement.objects.all(),
+                to_attr='prefetched_academic_requirements',
+            )
+        )
+    )
     if target_degree is not None:
         courses_qs = courses_qs.filter(degree_level=target_degree)
+    if search_q:
+        courses_qs = courses_qs.filter(
+            Q(name__icontains=search_q)
+            | Q(program_code__icontains=search_q)
+            | Q(faculty_department__icontains=search_q)
+            | Q(subject_area__icontains=search_q)
+        )
     courses_qs = courses_qs.order_by('name')
     scholarships = list(uni.scholarships.filter(is_active=True))
+    courses_list = list(courses_qs)
+    for c in courses_list:
+        c.university = uni
 
-    paginator = Paginator(courses_qs, max(1, min(50, int(request.GET.get('page_size') or 20))))
-    page_obj = paginator.get_page(request.GET.get('page') or 1)
-    course_rows = []
-    for c in page_obj.object_list:
-        course_schols = [s for s in scholarships if s.course_id in (None, c.pk)]
-        ev = (
-            UniversityMatchingService.match_course(student_profile, c, scholarships=course_schols)
-            if student_profile is not None
-            else None
+    if student_profile is not None:
+        uni_rec = UniversityMatchingService.match_university(student_profile, uni, courses_list, scholarships=scholarships)
+        retained_items = [(c, uni_rec['course_evaluations'][c.pk]) for c in uni_rec['retained_courses']]
+        total_available = uni_rec['total_available_count']
+        verified_cnt = uni_rec['verified_matches_count']
+        potential_cnt = uni_rec['potential_matches_count']
+        incomplete_cnt = uni_rec['profile_incomplete_count']
+        not_met_cnt = uni_rec['requirements_not_met_count']
+        insufficient_cnt = uni_rec['insufficient_info_count']
+        matched_count = uni_rec['matched_courses_count']
+        verification_count = uni_rec['verification_courses_count']
+    else:
+        unique_courses = deduplicate_courses_in_memory(courses_list)
+        retained_items = [(c, None) for c in unique_courses]
+        total_available = len(unique_courses)
+        verified_cnt = potential_cnt = incomplete_cnt = not_met_cnt = insufficient_cnt = matched_count = verification_count = 0
+
+    retained_items.sort(
+        key=lambda item: (
+            0 if (item[1] and item[1].get('result_group') == 'matched') else 1,
+            STATUS_PRIORITY.get(item[1]['overall_status'], 9) if item[1] else 0,
+            -(item[1].get('subject_score', 0)) if item[1] else 0,
+            item[0].name.lower(),
         )
-        course_rows.append(_serialize_course(c, university_scholarships=scholarships, eligibility=ev))
+    )
+
+    try:
+        page_size = max(1, min(50, int(request.GET.get('page_size') or 20)))
+    except ValueError:
+        page_size = 20
+    paginator = Paginator(retained_items, page_size)
+    page_obj = paginator.get_page(request.GET.get('page') or 1)
+    course_rows = [
+        _serialize_course(c, university_scholarships=scholarships, eligibility=ev)
+        for c, ev in page_obj.object_list
+    ]
 
     return JsonResponse({
         'ok': True,
         'university': uni.name,
         'study_level': target_degree or 'all',
         'page': page_obj.number,
+        'page_size': page_size,
         'total_pages': paginator.num_pages,
         'total_count': paginator.count,
+        'total_available_count': total_available,
+        'verified_matches_count': verified_cnt,
+        'potential_matches_count': potential_cnt,
+        'profile_incomplete_count': incomplete_cnt,
+        'requirements_not_met_count': not_met_cnt,
+        'insufficient_info_count': insufficient_cnt,
+        'matched_courses_count': matched_count,
+        'verification_courses_count': verification_count,
+        'has_next': page_obj.has_next(),
+        'has_prev': page_obj.has_previous(),
         'courses': course_rows,
     })
 
@@ -853,17 +1120,26 @@ def course_detail_api(request, course_id):
     """Return full course details, official sources, and profile eligibility assessment."""
     student_profile = _get_session_profile(request)
     course = get_object_or_404(
-        Course.objects.select_related('university__country').prefetch_related(
+        Course.objects.select_related('university__country', 'canonical_course').prefetch_related(
             Prefetch(
                 'academic_requirements',
                 queryset=AcademicRequirement.objects.all(),
                 to_attr='prefetched_academic_requirements',
-            )
+            ),
+            Prefetch(
+                'university__english_requirements',
+                queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
+                to_attr='prefetched_english_requirements',
+            ),
         ),
         pk=course_id,
-        is_active=True,
         is_approved=True,
     )
+    if course.is_duplicate_merged and course.canonical_course_id:
+        course = course.canonical_course
+    elif not course.is_active:
+        from django.http import Http404
+        raise Http404('Course is not active.')
     scholarships = list(course.university.scholarships.filter(is_active=True))
     course_schols = [s for s in scholarships if s.course_id in (None, course.pk)]
     ev = (

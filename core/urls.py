@@ -8,6 +8,7 @@ urlpatterns = [
     path('', views.home, name='home'),
     path('catalog/', views.catalog_api, name='catalog'),
     path('recommendations/', views.recommendations_api, name='recommendations'),
+    path('api/recommendations/summary/', views.recommendations_summary_api, name='recommendations_summary_api'),
     path('api/profile/', views.api_profile, name='api_profile'),
     path('api/subjects/suggest/', views.api_subjects_suggest, name='api_subjects_suggest'),
     path('api/countries/', views.api_countries, name='api_countries'),

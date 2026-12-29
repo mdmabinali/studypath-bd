@@ -92,9 +92,107 @@ NON_PROGRAM_TITLE_MARKERS = (
     'view all courses',
     'explore courses',
     'browse courses',
-    'research lab',
-    'laboratory',
+    'campus master plan',
+    'campus master plans',
+    'master plan',
+    'master plans',
+    'strategic plan',
+    'annual report',
+    'privacy policy',
+    'cookie policy',
+    'terms and conditions',
+    'terms of use',
+    'news and events',
+    'staff profile',
+    'staff directory',
+    'research project',
+    'accommodation',
+    'campus planning',
+    'estate directorate',
+    'reasons to study',
+    'why study',
+    'for entry in 20',
+    'study levels explained',
+    '바로가기',
+    '사업단',
+    '원서접수',
+    '재정지원',
+    '입학 홈페이지',
+    '전체보기',
+    '학부 소개',
+    '학부소개',
+    '연구프로그램',
+    '특차전형',
 )
+
+NON_PROGRAM_URL_SUBSTRINGS = (
+    '/estate-directorate',
+    '/campus-planning',
+    '/seek-wisdom',
+    '/why-study',
+    '/accommodation',
+    '/research-project',
+    '/privacy',
+    '/cookie',
+    '/policies/',
+    '/policy/',
+    '/staff-',
+    '/unilife/',
+    '/study-levels-explained',
+    '/news/',
+    '/events/',
+    '/blog/',
+)
+
+GENERIC_HUB_EXACT_TITLES = frozenset({
+    'master degrees',
+    'master degrees(current)',
+    'mba courses',
+    'mba programmes',
+    'bachelor degrees',
+})
+
+SCHOLARSHIP_NOISE_RE = re.compile(
+    r'\b(?:welcome\s+to|photo\s+gallery|event\s+highlights|vision\s*&\s*mission|'
+    r'make\s+a\s+contribution|top\s+\d+%\s+scientist|about\s+us|leadership\s+cha|'
+    r'skip\s+to\s+(?:main\s+content|navigation|footer)|cookie\s+(?:policy|settings)|'
+    r'privacy\s+policy)\b',
+    re.I,
+)
+
+
+def is_clean_scholarship_text(text):
+    """Ensure extracted scholarship text reflects real funding evidence, not site chrome."""
+    cleaned = strip_scraped_boilerplate(text) if 'strip_scraped_boilerplate' in globals() else re.sub(r'\s+', ' ', (text or '')).strip()
+    if len(cleaned) < 20:
+        return False
+    if SCHOLARSHIP_NOISE_RE.search(cleaned):
+        return False
+    if not re.search(r'\b(scholarship|bursary|tuition|fee|award|merit|grant|discount|stipend|funding|waiver)\b', cleaned, re.I):
+        return False
+    return True
+
+
+def validate_academic_program(title, source_url='', program_code='', overview=''):
+    """
+    Distinguish genuine academic awards from non-program campus/admin/promo pages.
+    Returns (is_valid: bool, reason: str).
+    """
+    clean_title = re.sub(r'\s+', ' ', (title or '')).strip()
+    lower = clean_title.lower()
+    url_lower = (source_url or '').lower()
+
+    if not clean_title:
+        return False, 'Missing program title'
+    if lower in GENERIC_LISTING_NAV_LABELS or lower in GENERIC_HUB_EXACT_TITLES:
+        return False, f"Generic hub label '{clean_title}'"
+    if any(marker in lower for marker in NON_PROGRAM_TITLE_MARKERS):
+        return False, f"Non-program title marker in '{clean_title}'"
+    if re.search(r'\b(?:master\s+plans?|campus\s+master|reasons\s+to\s+study|for\s+entry\s+in\s+20\d{2})\b', lower):
+        return False, f"Non-degree page title '{clean_title}'"
+    if any(seg in url_lower for seg in NON_PROGRAM_URL_SUBSTRINGS):
+        return False, f"Non-academic URL path in '{source_url}'"
+    return True, ''
 
 GENERIC_LISTING_NAV_LABELS = frozenset({
     'bachelor',
@@ -576,6 +674,7 @@ class _SimplePageParser(HTMLParser):
         self.text_chunks = []
 
         self._skip_depth = 0
+        self._chrome_depth = 0
         self._in_h1 = False
         self._in_title = False
         self._in_ld_json = False
@@ -605,6 +704,8 @@ class _SimplePageParser(HTMLParser):
             self._skip_depth += 1
             return
 
+        if tag in ('nav', 'header', 'footer', 'aside'):
+            self._chrome_depth += 1
         if tag == 'nav':
             self._in_nav = True
 
@@ -638,6 +739,9 @@ class _SimplePageParser(HTMLParser):
                 self._skip_depth -= 1
             return
 
+        if tag in ('nav', 'header', 'footer', 'aside'):
+            if self._chrome_depth > 0:
+                self._chrome_depth -= 1
         if tag == 'nav':
             self._in_nav = False
 
@@ -652,7 +756,7 @@ class _SimplePageParser(HTMLParser):
             self._in_h1 = False
         elif tag == 'title':
             self._in_title = False
-        elif self._skip_depth == 0 and tag in ('p', 'div', 'li', 'tr', 'td', 'th', 'dt', 'dd', 'h2', 'h3', 'h4'):
+        elif self._skip_depth == 0 and self._chrome_depth == 0 and tag in ('p', 'div', 'li', 'tr', 'td', 'th', 'dt', 'dd', 'h2', 'h3', 'h4'):
             self.text_chunks.append('\n')
 
     def handle_data(self, data):
@@ -667,7 +771,8 @@ class _SimplePageParser(HTMLParser):
             return
         if self._in_h1:
             self.h1_parts.append(data)
-        self.text_chunks.append(data)
+        if self._chrome_depth == 0:
+            self.text_chunks.append(data)
 
 
 def classify_degree_level(title, source_url=''):
@@ -682,10 +787,11 @@ def classify_degree_level(title, source_url=''):
     if not clean_title:
         return None, 'No program title found'
 
-    if lower in GENERIC_LISTING_NAV_LABELS:
-        return None, f"Skipped generic catalogue label '{clean_title}'"
+    is_valid, invalid_reason = validate_academic_program(clean_title, source_url=source_url)
+    if not is_valid:
+        return None, f'Skipped invalid non-degree page: {invalid_reason}'
 
-    if any(marker in lower for marker in NON_PROGRAM_TITLE_MARKERS) or re.search(r'\blab\b', lower):
+    if re.search(r'\blab\b', lower):
         return None, f"Skipped non-degree page '{clean_title}'"
 
     if '/study-areas/' in url_lower and not re.search(r'\b(bachelor|master|bsc|msc|ba|ma|beng|meng|mba|mscac)\b', lower):
@@ -913,6 +1019,27 @@ def _clean_lines(text_chunks):
     joined = ''.join(text_chunks)
     lines = [re.sub(r'\s+', ' ', ln).strip() for ln in joined.splitlines()]
     return [ln for ln in lines if ln]
+
+
+BOILERPLATE_CLEAN_RE = re.compile(
+    r'\b(?:skip\s+to\s+(?:main\s+content|navigation|footer|content)|accept\s+(?:all\s+)?cookies?|'
+    r'cookie\s+(?:policy|preferences|settings)|privacy\s+policy|terms\s+(?:of\s+use|and\s+conditions)|'
+    r'back\s+to\s+top|toggle\s+navigation|all\s+rights\s+reserved)\b',
+    re.I,
+)
+
+
+def strip_scraped_boilerplate(text):
+    """Remove navigation/cookie/footer chrome while preserving factual admission or scholarship prose."""
+    raw = (text or '').strip()
+    if not raw:
+        return ''
+    cleaned = BOILERPLATE_CLEAN_RE.sub(' ', raw)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip(' -|:•')
+    # Reject lines that look purely like breadcrumb menus ("Home > Study > Scholarships > ...")
+    if cleaned.count('>') >= 3 and len(cleaned) < 220:
+        return ''
+    return cleaned
 
 
 def extract_course_from_html(html, source_url):
@@ -1327,10 +1454,10 @@ def extract_course_from_html(html, source_url):
         'min_bachelor_cgpa': None,
         'min_gpa_cgpa': min_gpa_cgpa,
         'grading_scale': grading_scale[:60],
-        'academic_background_requirements': academic_background_requirements,
+        'academic_background_requirements': strip_scraped_boilerplate(academic_background_requirements),
         'subject_prerequisites': '',
         'additional_requirements': '',
-        'scholarship_details': scholarship_details,
+        'scholarship_details': strip_scraped_boilerplate(scholarship_details),
         'official_source_url': _clamp_source_url(source_url),
         '_confidence': confidence,
         '_structured': structured,
@@ -1650,10 +1777,10 @@ def _enrich_university_linked_policies(university, fetcher, robot_parser, visite
                     )
         elif kind == 'scholarship' and re.search(r'scholarship|bursary|tuition fee discount|merit award', text, re.I):
             clean_schol_lines = [
-                ln.strip() for ln in parser.text_chunks
-                if len(ln.strip()) > 35 and not re.search(r'skip to navigation|skip to main content|skip to footer|cookie', ln, re.I)
+                strip_scraped_boilerplate(ln) for ln in parser.text_chunks
+                if len(ln.strip()) > 35 and is_clean_scholarship_text(ln)
             ]
-            focused = next((ln for ln in clean_schol_lines if re.search(r'scholarship|bursary|award|discount', ln, re.I)), '')
+            focused = next((ln for ln in clean_schol_lines if ln), '')
             if focused:
                 Scholarship.objects.update_or_create(
                     university=university,
@@ -1666,6 +1793,81 @@ def _enrich_university_linked_policies(university, fetcher, robot_parser, visite
                         'verification_date': date.today(),
                     },
                 )
+
+
+def quarantine_invalid_courses(apply=True):
+    """
+    Detect non-degree/administrative/promo records inside active Courses and move them
+    to Admin Review Queue (is_approved=False + pending CourseSyncDraft) without deleting data.
+    """
+    flagged = []
+    for c in Course.objects.filter(is_active=True, is_approved=True, is_duplicate_merged=False).select_related('university'):
+        is_valid, reason = validate_academic_program(
+            c.name,
+            source_url=c.official_source_url,
+            program_code=c.program_code,
+            overview=c.course_overview,
+        )
+        if not is_valid:
+            flagged.append((c, reason))
+
+    if apply and flagged:
+        with transaction.atomic():
+            for c, reason in flagged:
+                c.is_approved = False
+                c.save(update_fields=['is_approved', 'updated_at'])
+                CourseSyncDraft.objects.get_or_create(
+                    university=c.university,
+                    target_course=c,
+                    status=CourseSyncDraft.STATUS_PENDING,
+                    defaults={
+                        'draft_type': CourseSyncDraft.TYPE_PROPOSED_UPDATE,
+                        'name': c.name,
+                        'program_code': c.program_code,
+                        'degree_level': c.degree_level,
+                        'official_source_url': c.official_source_url,
+                        'diff_summary': f'Flagged for admin review (non-academic / suspicious program): {reason}'[:500],
+                    },
+                )
+    return {
+        'flagged_count': len(flagged),
+        'examples': [
+            {'id': c.pk, 'university': c.university.name, 'name': c.name, 'reason': reason}
+            for c, reason in flagged[:20]
+        ],
+    }
+
+
+def cleanup_noisy_scholarships(apply=True):
+    """Deactivate Scholarship entries polluted with website navigation/footer chrome without deleting rows."""
+    from .models import Scholarship
+
+    noisy_schols = []
+    for s in Scholarship.objects.filter(is_active=True).select_related('university'):
+        combined = ' '.join(filter(None, [s.eligibility_criteria, s.benefits]))
+        if SCHOLARSHIP_NOISE_RE.search(combined) or (combined and not is_clean_scholarship_text(combined) and len(combined) > 80):
+            noisy_schols.append(s)
+
+    noisy_courses = []
+    for c in Course.objects.filter(is_active=True, is_duplicate_merged=False).exclude(scholarship_details='').only('id', 'scholarship_details'):
+        if SCHOLARSHIP_NOISE_RE.search(c.scholarship_details or ''):
+            noisy_courses.append(c)
+
+    if apply:
+        with transaction.atomic():
+            if noisy_schols:
+                Scholarship.objects.filter(pk__in=[s.pk for s in noisy_schols]).update(
+                    is_active=False,
+                    verification_status='NEEDS_REVIEW',
+                )
+            for c in noisy_courses:
+                c.scholarship_details = ''
+                c.save(update_fields=['scholarship_details', 'updated_at'])
+
+    return {
+        'deactivated_scholarships': len(noisy_schols),
+        'cleaned_course_scholarship_details': len(noisy_courses),
+    }
 
 
 def _find_matching_course(university, extracted):
@@ -1688,7 +1890,14 @@ def _find_matching_course(university, extracted):
         by_url = qs.filter(official_source_url__iexact=src_url).first()
         if by_url and (not name or by_url.name.lower() == name.lower() or qs.filter(official_source_url__iexact=src_url).count() == 1):
             return by_url
-    return None
+    from core.services.course_deduplication import find_existing_course_duplicate
+    return find_existing_course_duplicate(
+        university,
+        degree_level,
+        name,
+        program_code=code,
+        source_url='' if from_listing else src_url,
+    )
 
 
 def _to_str(val):

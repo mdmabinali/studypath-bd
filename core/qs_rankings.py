@@ -19,6 +19,80 @@ from .course_discovery import (
 from .models import University, UniversityRanking
 
 OFFICIAL_QS_RANKINGS_URL = 'https://www.topuniversities.com/world-university-rankings'
+DEFAULT_QS_EDITION = 2027
+
+
+def import_verified_qs_records(records, edition_year=DEFAULT_QS_EDITION, source_url=OFFICIAL_QS_RANKINGS_URL):
+    """
+    Safely import or verify QS World University Rankings records (single rank, tied '=19',
+    range band '151-160', or explicit NOT_RANKED_IN_VERIFIED_EDITION) without fabricating ranks.
+    """
+    now = timezone.now()
+    updated = 0
+    unranked_marked = 0
+    with transaction.atomic():
+        universities = list(
+            University.objects.filter(is_active=True).select_related('country').prefetch_related('aliases')
+        )
+        by_key = {}
+        by_domain = {}
+        for u in universities:
+            by_key[(u.country.name.lower(), u.canonical_key or University.build_canonical_key(u.name))] = u
+            if u.official_domain:
+                by_domain[u.official_domain.lower()] = u
+
+        for row in records:
+            raw_name = (row.get('name') or '').strip()
+            raw_country = (row.get('country') or '').strip().lower()
+            raw_domain = (row.get('official_domain') or '').strip().lower().removeprefix('www.')
+            uni = by_domain.get(raw_domain) if raw_domain else None
+            if uni is None and raw_name and raw_country:
+                uni = by_key.get((raw_country, University.build_canonical_key(raw_name)))
+            if uni is None:
+                continue
+
+            raw_status = row.get('ranking_status') or ''
+            raw_rank = row.get('rank_display') or row.get('qs_ranking') or ''
+            uni_source = (row.get('qs_source_url') or source_url)[:500]
+            if raw_status == University.RANKING_NOT_RANKED or str(raw_rank).strip().lower() in ('unranked', 'not ranked'):
+                uni.qs_ranking = None
+                uni.qs_rank_display = ''
+                uni.qs_ranking_year = edition_year
+                uni.qs_source_url = uni_source
+                uni.ranking_status = University.RANKING_NOT_RANKED
+                uni.qs_last_checked_at = now
+                uni.save(update_fields=['qs_ranking', 'qs_rank_display', 'qs_ranking_year', 'qs_source_url', 'ranking_status', 'qs_last_checked_at'])
+                unranked_marked += 1
+                continue
+
+            world_rank, low_b, high_b, display_val = _parse_rank_display(raw_rank)
+            if not world_rank:
+                continue
+            uni.qs_ranking = world_rank
+            uni.qs_rank_display = display_val[:40]
+            uni.qs_ranking_year = edition_year
+            uni.qs_source_url = uni_source
+            uni.ranking_status = University.RANKING_RANKED
+            uni.qs_last_checked_at = now
+            uni.save(update_fields=['qs_ranking', 'qs_rank_display', 'qs_ranking_year', 'qs_source_url', 'ranking_status', 'qs_last_checked_at'])
+            UniversityRanking.objects.update_or_create(
+                university=uni,
+                ranking_provider='QS World University Rankings',
+                ranking_edition=str(edition_year),
+                defaults={
+                    'world_rank': world_rank,
+                    'rank_lower_bound': low_b,
+                    'rank_upper_bound': high_b,
+                    'rank_display_value': display_val[:40],
+                    'official_ranking_url': uni_source,
+                    'last_checked_at': now,
+                    'last_verified_at': now,
+                    'ranking_status': University.RANKING_RANKED,
+                },
+            )
+            updated += 1
+    cache.delete('studypath_public_catalog_v1')
+    return {'updated': updated, 'unranked_marked': unranked_marked, 'edition': edition_year}
 
 
 def _parse_rank_display(raw_rank):
@@ -269,7 +343,7 @@ def sync_qs_rankings(fetcher=None, source_url=OFFICIAL_QS_RANKINGS_URL, live_cra
             if 'qs_ranking' in changed or 'qs_ranking_year' in changed or 'qs_rank_display' in changed:
                 updated += 1
 
-    cache.delete('core_public_catalog_payload_v1')
+    cache.delete('studypath_public_catalog_v1')
     return {
         'status': 'success',
         'updated_count': updated,

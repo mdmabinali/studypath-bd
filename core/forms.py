@@ -160,7 +160,13 @@ class StudentProfileForm(forms.ModelForm):
         return value
 
     def clean_mobile(self):
-        return self.cleaned_data['mobile'].strip()
+        value = self.cleaned_data['mobile'].strip()
+        digits = [ch for ch in value if ch.isdigit()]
+        if len(digits) < 8:
+            raise forms.ValidationError('Mobile number must contain at least 8 digits.')
+        if set(digits) == {'0'}:
+            raise forms.ValidationError('Enter a valid mobile number (zero-only numbers are not allowed).')
+        return value
 
     def clean_email(self):
         return self.cleaned_data['email'].strip().lower()

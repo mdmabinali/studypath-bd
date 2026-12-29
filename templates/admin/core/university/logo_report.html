@@ -1,0 +1,62 @@
+{% extends "admin/base_site.html" %}
+
+{% block content %}
+<div style="max-width:1100px">
+  <h1>University Logo Verification Report</h1>
+  <p>Summary of official university logos across active institutions.</p>
+
+  <div style="display:flex;gap:12px;flex-wrap:wrap;margin:16px 0">
+    <div class="module" style="padding:12px 16px"><strong>Verified Local:</strong> {{ counts.verified_local }}</div>
+    <div class="module" style="padding:12px 16px"><strong>Remote URL Only:</strong> {{ counts.remote_only }}</div>
+    <div class="module" style="padding:12px 16px"><strong>Missing Logo:</strong> {{ counts.missing }}</div>
+    <div class="module" style="padding:12px 16px"><strong>Failed Verification:</strong> {{ counts.failed }}</div>
+  </div>
+
+  <form method="get" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:14px 0">
+    <select name="country">
+      <option value="">All countries</option>
+      {% for c in countries %}
+      <option value="{{ c.slug }}"{% if selected_country == c.slug %} selected{% endif %}>{{ c.name }}</option>
+      {% endfor %}
+    </select>
+    <select name="status">
+      <option value="">Missing / Remote / Failed</option>
+      <option value="missing"{% if selected_status == 'missing' %} selected{% endif %}>Missing Logo</option>
+      <option value="remote_only"{% if selected_status == 'remote_only' %} selected{% endif %}>Remote URL Only</option>
+      <option value="failed"{% if selected_status == 'failed' %} selected{% endif %}>Failed Verification</option>
+      <option value="verified_local"{% if selected_status == 'verified_local' %} selected{% endif %}>Verified Local Asset</option>
+    </select>
+    <button type="submit" class="button default">Filter</button>
+    <a href="{% url 'admin:core_university_changelist' %}" class="button">Back to Universities</a>
+  </form>
+
+  <p><strong>Showing {{ universities|length }} of {{ total_matching }} matching universities.</strong></p>
+
+  <table style="width:100%">
+    <thead>
+      <tr>
+        <th>University</th>
+        <th>Country</th>
+        <th>Logo Status</th>
+        <th>Local Storage Path</th>
+        <th>Remote Logo URL</th>
+        <th>Error / Note</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for u in universities %}
+      <tr>
+        <td><a href="{% url 'admin:core_university_change' u.pk %}">{{ u.name }}</a></td>
+        <td>{{ u.country.name }}</td>
+        <td>{{ u.get_logo_status_display|default:"Unchecked" }}</td>
+        <td>{{ u.logo_storage_path|default:"—" }}</td>
+        <td>{% if u.logo_url %}<a href="{{ u.logo_url }}" target="_blank" rel="noopener noreferrer">Source ↗</a>{% else %}—{% endif %}</td>
+        <td>{{ u.logo_error|default:"—" }}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="6">No universities match the selected filter.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

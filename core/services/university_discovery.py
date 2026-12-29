@@ -193,8 +193,16 @@ class OfficialDomainVerificationService:
             )
             if cached_path:
                 university.logo_storage_path = cached_path
-                changed.append('logo_storage_path')
+                university.logo_status = University.LOGO_VERIFIED_LOCAL
+                university.logo_error = ''
+                changed.extend(['logo_storage_path', 'logo_status', 'logo_error'])
+            else:
+                university.logo_status = University.LOGO_REMOTE_ONLY
+                changed.append('logo_status')
             changed.extend(['logo_url', 'logo_source_url', 'logo_verified_at'])
+        elif not university.logo_url and not university.logo_storage_path and university.logo_status != University.LOGO_MISSING:
+            university.logo_status = University.LOGO_MISSING
+            changed.append('logo_status')
 
         now_ts = timezone.now()
         today = date.today()
@@ -228,35 +236,79 @@ class OfficialDomainVerificationService:
         return {'verified': True, 'updated_fields': changed}
 
     @staticmethod
+    def is_valid_image_bytes(raw, content_type=''):
+        """Validate image magic bytes and reject HTML/script payloads."""
+        if not raw or len(raw) < 64 or len(raw) > 512 * 1024:
+            return False, 'Invalid file size'
+        head = raw[:512].lstrip()
+        if head[:4] == b'\x89PNG':
+            return True, '.png'
+        if head[:3] == b'\xff\xd8\xff':
+            return True, '.jpg'
+        if head[:6] in (b'GIF87a', b'GIF89a'):
+            return True, '.gif'
+        if head[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+            return True, '.webp'
+        if head[:4] == b'\x00\x00\x01\x00':
+            return True, '.ico'
+        head_txt = head.decode('utf-8', 'ignore').lower()
+        if '<svg' in head_txt:
+            full_low = raw.decode('utf-8', 'ignore').lower()
+            if '<script' in full_low:
+                return False, 'Unsafe SVG script tag rejected'
+            return True, '.svg'
+        return False, f'Unrecognized image payload ({content_type or "unknown"})'
+
+    @staticmethod
     def cache_logo_locally(university, logo_url):
-        """Cache verified SVG/PNG/JPEG official logo locally to avoid repeated external requests."""
+        """Cache verified SVG/PNG/JPEG/WebP official logo locally after magic-byte validation."""
         try:
             safe_img = validate_public_https_url(logo_url, resolve_dns=False)
             req = Request(safe_img, headers={'User-Agent': DEFAULT_USER_AGENT})
             with urlopen(req, timeout=8) as resp:
                 ct = (resp.headers.get('Content-Type') or '').lower()
-                if resp.status != 200 or not ct.startswith('image/'):
+                if resp.status != 200 or (ct and not ct.startswith('image/') and 'svg' not in ct):
+                    university.logo_error = f'Invalid HTTP/Content-Type ({resp.status}, {ct[:40]})'[:255]
                     return ''
                 raw = resp.read(512 * 1024 + 1)
-                if not raw or len(raw) > 512 * 1024:
+                ok, info = OfficialDomainVerificationService.is_valid_image_bytes(raw, ct)
+                if not ok:
+                    university.logo_error = info[:255]
                     return ''
-                ext = '.png'
-                if 'svg' in ct or safe_img.lower().endswith('.svg'):
-                    ext = '.svg'
-                elif 'jpeg' in ct or 'jpg' in ct:
-                    ext = '.jpg'
-                elif 'webp' in ct:
-                    ext = '.webp'
-                elif 'x-icon' in ct or 'vnd.microsoft.icon' in ct:
-                    ext = '.ico'
                 logos_dir = Path(settings.BASE_DIR) / 'static' / 'core' / 'logos'
                 logos_dir.mkdir(parents=True, exist_ok=True)
-                filename = f'{university.slug or university.pk}{ext}'
+                filename = f'{university.slug or university.pk}{info}'
                 target = logos_dir / filename
                 target.write_bytes(raw)
+                university.logo_error = ''
                 return f'core/logos/{filename}'
-        except Exception:
+        except Exception as exc:
+            university.logo_error = str(exc)[:255]
             return ''
+
+    @staticmethod
+    def reconcile_logo_statuses():
+        """Audit existing universities and mark verified_local / remote_only / missing cleanly."""
+        static_root = Path(settings.BASE_DIR) / 'static'
+        counts = {'verified_local': 0, 'remote_only': 0, 'missing': 0, 'failed': 0}
+        to_update = []
+        for u in University.objects.filter(is_active=True).only(
+            'id', 'logo_storage_path', 'logo_url', 'logo_status', 'logo_error'
+        ):
+            target_status = University.LOGO_MISSING
+            if u.logo_storage_path and (static_root / u.logo_storage_path).is_file():
+                target_status = University.LOGO_VERIFIED_LOCAL
+            elif u.logo_url:
+                target_status = University.LOGO_REMOTE_ONLY
+            elif u.logo_error:
+                target_status = University.LOGO_FAILED
+            counts[target_status] += 1
+            if u.logo_status != target_status:
+                u.logo_status = target_status
+                to_update.append(u)
+        if to_update:
+            University.objects.bulk_update(to_update, ['logo_status'], batch_size=250)
+        return counts
 
     @staticmethod
     def validate_image_url(image_url):

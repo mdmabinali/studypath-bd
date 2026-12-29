@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 db.sqlite3
 db.sqlite3-journal
+.local_backups/
 staticfiles/
 .env
 .env.*

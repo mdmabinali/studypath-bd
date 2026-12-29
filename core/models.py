@@ -271,11 +271,38 @@ class University(models.Model):
     state_province = models.CharField(max_length=120, blank=True, default='', verbose_name='State / Province')
     description = models.TextField(blank=True, default='')
     accreditation_information = models.TextField(blank=True, default='')
+    LOGO_VERIFIED_LOCAL = 'verified_local'
+    LOGO_REMOTE_ONLY = 'remote_only'
+    LOGO_MISSING = 'missing'
+    LOGO_FAILED = 'failed'
+    LOGO_STATUS_CHOICES = [
+        (LOGO_VERIFIED_LOCAL, 'Verified Local Asset'),
+        (LOGO_REMOTE_ONLY, 'Remote URL Only'),
+        (LOGO_MISSING, 'Missing Logo'),
+        (LOGO_FAILED, 'Failed Verification'),
+    ]
+
     logo_url = models.URLField(max_length=500, blank=True, default='', verbose_name='University logo URL')
     logo_source_url = models.URLField(max_length=500, blank=True, default='')
     logo_storage_path = models.CharField(max_length=300, blank=True, default='')
     logo_attribution = models.CharField(max_length=255, blank=True, default='')
     logo_verified_at = models.DateTimeField(null=True, blank=True)
+    logo_status = models.CharField(
+        max_length=24,
+        choices=LOGO_STATUS_CHOICES,
+        blank=True,
+        default='',
+        db_index=True,
+    )
+    logo_error = models.CharField(max_length=255, blank=True, default='')
+    official_legal_name = models.CharField(max_length=255, blank=True, default='')
+    official_identifier = models.CharField(
+        max_length=120,
+        blank=True,
+        default='',
+        db_index=True,
+        help_text='Official institutional ID (e.g. TEQSA/CRICOS/UKPRN/ROR/MQA code).',
+    )
     official_website = models.URLField(blank=True, default='')
     official_domain = models.CharField(max_length=255, blank=True, default='', db_index=True)
     admission_website = models.URLField(max_length=500, blank=True, default='', verbose_name='Official admission website')
@@ -357,6 +384,9 @@ class University(models.Model):
     class Meta:
         ordering = ['name']
         verbose_name_plural = 'Universities'
+        indexes = [
+            models.Index(fields=['country', 'is_active'], name='uni_country_active_idx'),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=['country', 'name'],
@@ -816,6 +846,17 @@ class Course(models.Model):
         db_index=True,
         help_text='Only approved courses are shown to students on the website.',
     )
+    normalized_course_title = models.CharField(max_length=255, blank=True, default='', db_index=True)
+    canonical_course_url = models.URLField(max_length=500, blank=True, default='', db_index=True)
+    deduplication_group_id = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    canonical_course = models.ForeignKey(
+        'self',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='merged_duplicates',
+    )
+    is_duplicate_merged = models.BooleanField(default=False, db_index=True)
     source_check_missing = models.BooleanField(
         default=False,
         help_text='Marked True if daily sync could not find the source page; record is preserved.',
@@ -834,6 +875,12 @@ class Course(models.Model):
         ordering = ['degree_level', 'name']
         verbose_name = 'Course / Program'
         verbose_name_plural = 'Courses / Programs'
+        indexes = [
+            models.Index(
+                fields=['university', 'is_active', 'is_approved', 'is_duplicate_merged', 'degree_level'],
+                name='course_uni_active_lvl_idx',
+            ),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=['university', 'degree_level', 'program_code'],
@@ -1487,8 +1534,12 @@ class StudentProfile(models.Model):
         super().clean()
         errors = {}
 
-        if self.mobile and sum(ch.isdigit() for ch in self.mobile) < 8:
-            errors['mobile'] = 'Mobile number must contain at least 8 digits.'
+        if self.mobile:
+            digits = [ch for ch in self.mobile if ch.isdigit()]
+            if len(digits) < 8:
+                errors['mobile'] = 'Mobile number must contain at least 8 digits.'
+            elif set(digits) == {'0'}:
+                errors['mobile'] = 'Enter a valid mobile number (zero-only numbers are not allowed).'
 
         if (
             self.ssc_passing_year is not None
@@ -1935,13 +1986,17 @@ class EligibilityResult(models.Model):
 
     STATUS_ELIGIBLE = 'eligible'
     STATUS_POTENTIALLY_ELIGIBLE = 'potentially_eligible'
+    STATUS_PROFILE_INCOMPLETE = 'profile_incomplete'
+    STATUS_IMPROVEMENT_REQUIRED = 'improvement_required'
     STATUS_NOT_ELIGIBLE = 'not_eligible'
     STATUS_INSUFFICIENT_INFO = 'insufficient_information'
     STATUS_CHOICES = [
-        (STATUS_ELIGIBLE, 'Eligible'),
-        (STATUS_POTENTIALLY_ELIGIBLE, 'Potentially Eligible'),
-        (STATUS_NOT_ELIGIBLE, 'Not Eligible'),
-        (STATUS_INSUFFICIENT_INFO, 'Insufficient Information'),
+        (STATUS_ELIGIBLE, 'Meets Verified Criteria'),
+        (STATUS_POTENTIALLY_ELIGIBLE, 'Potential Match'),
+        (STATUS_PROFILE_INCOMPLETE, 'Profile Incomplete'),
+        (STATUS_IMPROVEMENT_REQUIRED, 'Improvement Required'),
+        (STATUS_NOT_ELIGIBLE, 'Requirements Not Met'),
+        (STATUS_INSUFFICIENT_INFO, 'University Data Incomplete'),
     ]
 
     student_profile = models.ForeignKey(

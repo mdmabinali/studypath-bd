@@ -1,8 +1,10 @@
+import re
 from decimal import Decimal
 
 from django.db import transaction
 
 from .models import Course, EligibilityResult
+from .services.course_deduplication import deduplicate_courses_in_memory
 from .services.subject_matcher import (
     MATCH_CATEGORY_LABELS,
     MATCH_NEEDS_VERIFICATION,
@@ -16,19 +18,39 @@ from .services.subject_matcher import (
 
 STATUS_ELIGIBLE = EligibilityResult.STATUS_ELIGIBLE
 STATUS_POTENTIALLY_ELIGIBLE = EligibilityResult.STATUS_POTENTIALLY_ELIGIBLE
+STATUS_PROFILE_INCOMPLETE = EligibilityResult.STATUS_PROFILE_INCOMPLETE
+STATUS_IMPROVEMENT_REQUIRED = EligibilityResult.STATUS_IMPROVEMENT_REQUIRED
 STATUS_NOT_ELIGIBLE = EligibilityResult.STATUS_NOT_ELIGIBLE
 STATUS_INSUFFICIENT_INFO = EligibilityResult.STATUS_INSUFFICIENT_INFO
 
+STATE_PASS = 'PASS'
+STATE_FAIL = 'FAIL'
+STATE_UNKNOWN = 'UNKNOWN'
+
+INTERNAL_MEETS = 'MEETS_VERIFIED_CRITERIA'
+INTERNAL_POTENTIAL = 'POTENTIAL_MATCH'
+INTERNAL_PROFILE_INCOMPLETE = 'PROFILE_INCOMPLETE'
+INTERNAL_IMPROVEMENT_REQUIRED = 'IMPROVEMENT_REQUIRED'
+INTERNAL_VERIFY = 'UNIVERSITY_DATA_INCOMPLETE'
+INTERNAL_INSUFFICIENT = 'UNIVERSITY_DATA_INCOMPLETE'
+INTERNAL_DOES_NOT_MEET = 'REQUIREMENTS_NOT_MET'
+INTERNAL_SUBJECT_NOT_MET = 'SUBJECT_REQUIREMENT_NOT_MET'
+INTERNAL_ACADEMIC_NOT_MET = 'ACADEMIC_REQUIREMENT_NOT_MET'
+INTERNAL_LANGUAGE_NOT_MET = 'LANGUAGE_REQUIREMENT_NOT_MET'
+INTERNAL_DEGREE_NOT_ELIGIBLE = 'DEGREE_LEVEL_NOT_ELIGIBLE'
+
 STATUS_LABELS = {
-    STATUS_ELIGIBLE: 'Profile Match',
-    STATUS_POTENTIALLY_ELIGIBLE: 'Conditional Match',
-    STATUS_NOT_ELIGIBLE: 'Requirement Not Met',
-    STATUS_INSUFFICIENT_INFO: 'Insufficient Information',
+    STATUS_ELIGIBLE: 'Meets Verified Criteria',
+    STATUS_POTENTIALLY_ELIGIBLE: 'Potential Match',
+    STATUS_PROFILE_INCOMPLETE: 'Profile Incomplete',
+    STATUS_IMPROVEMENT_REQUIRED: 'Improvement Required',
+    STATUS_NOT_ELIGIBLE: 'Requirements Not Met',
+    STATUS_INSUFFICIENT_INFO: 'University Data Incomplete',
 }
 
 NO_ENGLISH_NOTICE = (
-    'English requirements available — test score not provided. '
-    'Recommendations are based on your academic profile. English language proficiency may still be required.'
+    'Recommendations are based on your academic profile. '
+    'English language proficiency requirements need to be confirmed.'
 )
 
 ADMISSION_DISCLAIMER = 'Final admission decisions are made by the respective university.'
@@ -36,8 +58,10 @@ ADMISSION_DISCLAIMER = 'Final admission decisions are made by the respective uni
 STATUS_PRIORITY = {
     STATUS_ELIGIBLE: 0,
     STATUS_POTENTIALLY_ELIGIBLE: 1,
-    STATUS_INSUFFICIENT_INFO: 2,
-    STATUS_NOT_ELIGIBLE: 3,
+    STATUS_PROFILE_INCOMPLETE: 2,
+    STATUS_INSUFFICIENT_INFO: 3,
+    STATUS_IMPROVEMENT_REQUIRED: 4,
+    STATUS_NOT_ELIGIBLE: 5,
 }
 
 
@@ -63,46 +87,64 @@ def _has_ielts_band_requirements(course):
 
 def _effective_academic_thresholds(course):
     """
-    Resolve explicit SSC/HSC/Bachelor GPA thresholds with safe fallback
-    to generic min_gpa_cgpa + grading_scale when populated.
+    Resolve explicit SSC/HSC/Bachelor GPA thresholds safely.
+    Never treats Foundation, Diploma, STPM, percentage, or unspecified grading_scale
+    values as Bangladeshi HSC (5.00) or Bachelor (4.00) GPA without explicit equivalency.
     """
     min_ssc = course.min_ssc_gpa
     min_hsc = course.min_hsc_gpa
     min_bachelor = course.min_bachelor_cgpa
+    unknown_equivalency_msg = ''
 
     if course.min_gpa_cgpa is not None:
-        scale = (course.grading_scale or '').lower()
+        scale = (course.grading_scale or '').strip().lower()
         val = course.min_gpa_cgpa
-        is_foreign_non_equiv = any(
-            marker in scale for marker in ('100', 'percent', 'atar', '7.0', '7', 'uk', 'first', '2:1', '2:2', '9.0', '4.3', '4.5', '12')
+        non_bd_markers = (
+            '100', 'percent', '%', 'atar', 'foundation', 'diploma', 'stpm', 'matric',
+            'ib', 'a-level', 'a level', 'o-level', 'o level', 'uec', '7.0', '7',
+            'uk', 'first', '2:1', '2:2', '9.0', '4.3', '4.5', '12',
         )
-        if not is_foreign_non_equiv:
-            if ('5' in scale or not scale) and course.degree_level == Course.DEGREE_BACHELORS and val <= Decimal('5.00'):
+        is_foreign_non_equiv = (not scale) or any(marker in scale for marker in non_bd_markers)
+        if is_foreign_non_equiv:
+            unknown_equivalency_msg = (
+                f"Course lists minimum grade {val:.2f} ({course.grading_scale or 'unspecified scale'}); "
+                'verified Bangladeshi qualification equivalency is unknown and cannot be assumed as passed.'
+            )
+        else:
+            if ('5.0' in scale or '5' in scale or 'hsc' in scale) and course.degree_level == Course.DEGREE_BACHELORS and val <= Decimal('5.00'):
                 if min_hsc is None:
                     min_hsc = val
-            elif ('4' in scale or not scale) and course.degree_level in (Course.DEGREE_MASTERS, Course.DEGREE_DOCTORAL) and val <= Decimal('4.00'):
+            elif ('4.0' in scale or '4' in scale or 'bachelor' in scale) and course.degree_level in (Course.DEGREE_MASTERS, Course.DEGREE_DOCTORAL) and val <= Decimal('4.00'):
                 if min_bachelor is None:
                     min_bachelor = val
+            else:
+                unknown_equivalency_msg = (
+                    f"Course lists minimum grade {val:.2f} ({course.grading_scale}); "
+                    'verified Bangladeshi qualification equivalency requires manual confirmation.'
+                )
 
-    return min_ssc, min_hsc, min_bachelor
+    return min_ssc, min_hsc, min_bachelor, unknown_equivalency_msg
 
 
 def _evaluate_academic(profile, course):
-    """Evaluate SSC, HSC, and Bachelor's academic criteria against a course."""
+    """Evaluate SSC, HSC, and Bachelor's academic criteria using PASS / FAIL / UNKNOWN."""
     if profile is None:
         return (
             STATUS_INSUFFICIENT_INFO,
+            STATE_UNKNOWN,
             ['Create your academic profile to compare academic requirements.'],
             [],
             False,
+            True,
         )
 
-    min_ssc, min_hsc, min_bachelor = _effective_academic_thresholds(course)
+    min_ssc, min_hsc, min_bachelor, unknown_equiv_msg = _effective_academic_thresholds(course)
     has_bachelor = _has_bachelor_background(profile)
     reasons = []
     comparisons = []
     failed = False
     verified_academic_checked = False
+    has_unknown = bool(unknown_equiv_msg)
 
     if course.degree_level in (Course.DEGREE_MASTERS, Course.DEGREE_DOCTORAL) and not has_bachelor:
         failed = True
@@ -169,39 +211,95 @@ def _evaluate_academic(profile, course):
             failed = True
             reasons.append(f"Minimum Bachelor's CGPA {min_bachelor:.2f} is required.")
 
+    if unknown_equiv_msg:
+        reasons.append(unknown_equiv_msg)
+
     if failed:
-        return STATUS_NOT_ELIGIBLE, reasons, comparisons, verified_academic_checked
+        return STATUS_NOT_ELIGIBLE, STATE_FAIL, reasons, comparisons, verified_academic_checked, False
 
-    if not verified_academic_checked:
-        if course.min_gpa_cgpa is not None and course.grading_scale:
+    if unknown_equiv_msg or not verified_academic_checked:
+        if not verified_academic_checked and not unknown_equiv_msg:
             reasons.append(
-                f'Course lists minimum result {course.min_gpa_cgpa:.2f} ({course.grading_scale}); '
-                'do not assume automatic GPA equivalence without verifying Bangladesh criteria.'
+                f'Academic thresholds are not yet published for this program '
+                f'(your profile: HSC GPA {profile.hsc_gpa:.2f}'
+                f"{f', Bachelor CGPA {profile.bachelor_cgpa:.2f}' if has_bachelor else ''})."
             )
-            return STATUS_POTENTIALLY_ELIGIBLE, reasons, comparisons, False
-        reasons.append(
-            f'Academic thresholds are not yet published for this program '
-            f'(your profile: HSC GPA {profile.hsc_gpa:.2f}'
-            f"{f', Bachelor CGPA {profile.bachelor_cgpa:.2f}' if has_bachelor else ''})."
-        )
-        return STATUS_INSUFFICIENT_INFO, reasons, comparisons, False
+        return STATUS_INSUFFICIENT_INFO, STATE_UNKNOWN, reasons, comparisons, verified_academic_checked, True
 
-    if course.subject_prerequisites or course.academic_background_requirements or course.additional_requirements:
-        reasons.append('Verify listed subject prerequisites and academic background requirements.')
-
-    return STATUS_ELIGIBLE, reasons, comparisons, True
+    return STATUS_ELIGIBLE, STATE_PASS, reasons, comparisons, True, False
 
 
-def _evaluate_english(profile, course):
+def _resolve_english_requirements(course):
     """
-    Evaluate English language proficiency across Scenarios A, B, C, and D,
-    including individual IELTS band / PTE component checks and Insufficient Information.
+    Resolve program-specific English thresholds first, falling back to verified
+    university-wide EnglishRequirement records only when no course-level threshold exists.
+    Never converts between IELTS and PTE.
     """
     req_ielts = course.min_ielts_overall
+    bands = {
+        'listening': course.min_ielts_listening,
+        'reading': course.min_ielts_reading,
+        'writing': course.min_ielts_writing,
+        'speaking': course.min_ielts_speaking,
+    }
     req_pte = course.min_pte_overall
+    pte_notes = course.min_pte_band_notes or ''
+    policy_source = 'course'
+
+    if req_ielts is None or req_pte is None:
+        uni_eng_rows = getattr(getattr(course, 'university', None), 'prefetched_english_requirements', None)
+        if uni_eng_rows is None and getattr(course, 'university_id', None):
+            uni_eng_rows = list(course.university.english_requirements.filter(verification_status='VERIFIED'))
+        uni_eng_rows = uni_eng_rows or []
+
+        # Prefer course-specific EnglishRequirement rows first, then university-wide scope
+        course_rows = [r for r in uni_eng_rows if r.course_id == course.pk]
+        uni_rows = [
+            r for r in uni_eng_rows
+            if r.course_id is None
+            and (
+                not getattr(r, 'requirement_scope', '')
+                or str(getattr(r, 'requirement_scope', '')).lower()
+                in ('all', 'both', 'university', str(course.degree_level).lower())
+            )
+        ]
+        # Respect explicit university-wide or degree-level English policy only when course specifies English URL or university publishes a clean uni-wide baseline
+        for row in course_rows + uni_rows:
+            scope = 'course' if row.course_id == course.pk else 'university'
+            if scope == 'university' and not (course.english_requirements_source_url or getattr(course.university, 'english_page_url', '') or getattr(row, 'official_source_url', '')):
+                continue
+            t_type = (row.test_type or '').upper()
+            if 'IELTS' in t_type and req_ielts is None and row.minimum_overall_score is not None:
+                req_ielts = row.minimum_overall_score
+                if not any(v is not None for v in bands.values()):
+                    bands = {
+                        'listening': row.listening_requirement,
+                        'reading': row.reading_requirement,
+                        'writing': row.writing_requirement,
+                        'speaking': row.speaking_requirement,
+                    }
+                if scope == 'university':
+                    policy_source = 'university'
+            elif 'PTE' in t_type and req_pte is None and row.minimum_overall_score is not None:
+                req_pte = int(row.minimum_overall_score)
+                if not pte_notes and row.other_requirements:
+                    pte_notes = row.other_requirements
+                if scope == 'university':
+                    policy_source = 'university'
+
+    return req_ielts, bands, req_pte, pte_notes, policy_source
+
+
+def _evaluate_english(profile, course, student_english_bands=None):
+    """
+    Evaluate English language proficiency across Scenarios A, B, C, and D with
+    explicit PASS / FAIL / UNKNOWN states and university-wide fallback support.
+    """
+    req_ielts, req_bands, req_pte, pte_notes, policy_source = _resolve_english_requirements(course)
+    policy_tag = ' (university-wide official policy)' if policy_source == 'university' else ''
 
     if profile is None:
-        return STATUS_POTENTIALLY_ELIGIBLE, [NO_ENGLISH_NOTICE], [], False
+        return STATUS_PROFILE_INCOMPLETE, STATE_UNKNOWN, [NO_ENGLISH_NOTICE], [], False, True
 
     has_ielts = profile.ielts_overall is not None
     has_pte = profile.pte_overall is not None
@@ -209,40 +307,77 @@ def _evaluate_english(profile, course):
 
     if not has_ielts and not has_pte:
         if not has_any_english_req:
-            return STATUS_INSUFFICIENT_INFO, [NO_ENGLISH_NOTICE], [], False
-        return STATUS_POTENTIALLY_ELIGIBLE, [NO_ENGLISH_NOTICE], [], True
+            return STATUS_INSUFFICIENT_INFO, STATE_UNKNOWN, [NO_ENGLISH_NOTICE], [], False, False
+        return (
+            STATUS_PROFILE_INCOMPLETE,
+            STATE_UNKNOWN,
+            [NO_ENGLISH_NOTICE],
+            [],
+            True,
+            True,
+        )
 
     reasons = []
     comparisons = []
     confirmed_pass = False
     band_pending_pass = False
     failed_checks = []
+    failed_band = False
     unverified_course_checks = []
+    band_mins_exist = any(v is not None for v in req_bands.values())
 
     if has_ielts:
         if req_ielts is not None:
             met = profile.ielts_overall >= req_ielts
             comparisons.append({
-                'label': 'IELTS Overall',
+                'label': f'IELTS Overall{policy_tag}',
                 'required': f'{req_ielts:.1f}',
                 'student': f'{profile.ielts_overall:.1f}',
                 'met': met,
             })
             if met:
-                if _has_ielts_band_requirements(course):
-                    band_pending_pass = True
-                    reasons.append(
-                        f'Your IELTS overall score {profile.ielts_overall:.1f} meets {req_ielts:.1f}, '
-                        'but individual band minimums apply and individual band scores are not verified in your profile.'
-                    )
+                if band_mins_exist:
+                    if isinstance(student_english_bands, dict):
+                        band_failed_msgs = []
+                        for b_name, min_b in req_bands.items():
+                            if min_b is None:
+                                continue
+                            stu_b = student_english_bands.get(b_name)
+                            if stu_b is None:
+                                band_pending_pass = True
+                            elif Decimal(str(stu_b)) < min_b:
+                                band_failed_msgs.append(
+                                    f'IELTS {b_name.capitalize()} {stu_b} is below required {min_b:.1f}.'
+                                )
+                        if band_failed_msgs:
+                            failed_band = True
+                            failed_checks.extend(band_failed_msgs)
+                            comparisons.append({
+                                'label': 'IELTS Band Minimums',
+                                'required': ', '.join(f'{k[0].upper()} {v:.1f}' for k, v in req_bands.items() if v is not None),
+                                'student': 'Band score below minimum',
+                                'met': False,
+                            })
+                        elif not band_pending_pass:
+                            confirmed_pass = True
+                            reasons.append(
+                                f'Your IELTS score {profile.ielts_overall:.1f} and component bands meet published requirements{policy_tag}.'
+                            )
+                    else:
+                        band_pending_pass = True
+                        bands_txt = ', '.join(f'{k.capitalize()} {v:.1f}' for k, v in req_bands.items() if v is not None)
+                        reasons.append(
+                            f'Your IELTS overall score {profile.ielts_overall:.1f} meets {req_ielts:.1f}{policy_tag}, '
+                            f'but minimum bands ({bands_txt}) apply and individual band scores are missing in your profile.'
+                        )
                 else:
                     confirmed_pass = True
                     reasons.append(
-                        f'Your IELTS score {profile.ielts_overall:.1f} meets the minimum requirement ({req_ielts:.1f}).'
+                        f'Your IELTS score {profile.ielts_overall:.1f} meets the minimum requirement ({req_ielts:.1f}){policy_tag}.'
                     )
             else:
                 failed_checks.append(
-                    f'Your IELTS score {profile.ielts_overall:.1f} is below the minimum requirement ({req_ielts:.1f}).'
+                    f'Your IELTS score {profile.ielts_overall:.1f} is below the minimum requirement ({req_ielts:.1f}){policy_tag}.'
                 )
         else:
             unverified_course_checks.append(
@@ -253,26 +388,26 @@ def _evaluate_english(profile, course):
         if req_pte is not None:
             met = profile.pte_overall >= req_pte
             comparisons.append({
-                'label': 'PTE Academic Overall',
+                'label': f'PTE Academic Overall{policy_tag}',
                 'required': str(req_pte),
                 'student': str(profile.pte_overall),
                 'met': met,
             })
             if met:
-                if course.min_pte_band_notes:
+                if pte_notes:
                     band_pending_pass = True
                     reasons.append(
-                        f'Your PTE Academic overall score {profile.pte_overall} meets {req_pte}, '
-                        'but component minimums apply and individual component scores are not verified in your profile.'
+                        f'Your PTE Academic overall score {profile.pte_overall} meets {req_pte}{policy_tag}, '
+                        'but component minimums apply and individual component scores are missing in your profile.'
                     )
                 else:
                     confirmed_pass = True
                     reasons.append(
-                        f'Your PTE Academic score {profile.pte_overall} meets the minimum requirement ({req_pte}).'
+                        f'Your PTE Academic score {profile.pte_overall} meets the minimum requirement ({req_pte}){policy_tag}.'
                     )
             else:
                 failed_checks.append(
-                    f'Your PTE Academic score {profile.pte_overall} is below the minimum requirement ({req_pte}).'
+                    f'Your PTE Academic score {profile.pte_overall} is below the minimum requirement ({req_pte}){policy_tag}.'
                 )
         else:
             unverified_course_checks.append(
@@ -282,20 +417,21 @@ def _evaluate_english(profile, course):
     if confirmed_pass:
         reasons.extend(failed_checks)
         reasons.extend(unverified_course_checks)
-        return STATUS_ELIGIBLE, reasons, comparisons, True
+        return STATUS_ELIGIBLE, STATE_PASS, reasons, comparisons, True, False
 
-    if band_pending_pass:
+    if band_pending_pass and not failed_band:
         reasons.extend(failed_checks)
         reasons.extend(unverified_course_checks)
-        return STATUS_POTENTIALLY_ELIGIBLE, reasons, comparisons, True
+        return STATUS_PROFILE_INCOMPLETE, STATE_UNKNOWN, reasons, comparisons, True, True
 
-    if failed_checks and not unverified_course_checks:
-        return STATUS_NOT_ELIGIBLE, failed_checks, comparisons, True
+    if failed_checks:
+        return STATUS_NOT_ELIGIBLE, STATE_FAIL, failed_checks, comparisons, True, False
 
     if not has_any_english_req:
-        return STATUS_INSUFFICIENT_INFO, unverified_course_checks, comparisons, False
+        return STATUS_INSUFFICIENT_INFO, STATE_UNKNOWN, unverified_course_checks, comparisons, False, False
 
-    return STATUS_POTENTIALLY_ELIGIBLE, failed_checks + unverified_course_checks, comparisons, has_any_english_req
+    # Course has published requirement for another test only (e.g. student gave PTE, course only lists IELTS) — no fabricated equivalence
+    return STATUS_PROFILE_INCOMPLETE, STATE_UNKNOWN, unverified_course_checks, comparisons, True, True
 
 
 def _evaluate_scholarships(profile, course, scholarships=None):
@@ -356,12 +492,32 @@ def _evaluate_scholarships(profile, course, scholarships=None):
     )
 
 
-def evaluate_course_eligibility(profile, course, scholarships=None, academic_requirements=None):
+def _check_subject_prerequisites(profile, course):
+    """Return (STATE_PASS|STATE_UNKNOWN, missing_label, reason) for undergraduate/subject prerequisites."""
+    prereq_blob = ' '.join(
+        filter(None, [course.subject_prerequisites or '', course.academic_background_requirements or ''])
+    ).strip()
+    if not prereq_blob:
+        return STATE_PASS, '', ''
+    if re.search(
+        r'\b(mathematics|maths|higher\s+math|additional\s+math|calculus|physics|chemistry|biology)\b',
+        prereq_blob,
+        re.I,
+    ):
+        return (
+            STATE_UNKNOWN,
+            'Required HSC / prior subject grade (e.g. Mathematics)',
+            f"Published prerequisite ({prereq_blob[:120]}) requires subject/grade verification not recorded in your profile.",
+        )
+    return STATE_PASS, '', ''
+
+
+def evaluate_course_eligibility(profile, course, scholarships=None, academic_requirements=None, student_english_bands=None):
     """
-    Evaluate preliminary course eligibility with clear outcomes:
-    Strong Academic Match, Related Subject Match, Potential Match — Additional Requirements,
-    Academic Match — Subject Not Provided, Requirements Need Verification,
-    or Does Not Currently Meet Published Requirements / Requirement Not Met.
+    Evaluate preliminary course eligibility using strict PASS / FAIL / UNKNOWN checks
+    and standardized statuses:
+    Meets Verified Criteria, Potential Match, Profile Incomplete,
+    Improvement Required, Requirements Not Met, or University Data Incomplete.
     """
     acad_reqs = (
         academic_requirements
@@ -371,12 +527,19 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
     if acad_reqs is None:
         acad_reqs = list(course.academic_requirements.all())
 
-    academic_status, academic_reasons, academic_comparisons, has_academic_req = _evaluate_academic(
+    has_verified_source = bool(
+        getattr(course, 'is_verified', False)
+        and (getattr(course, 'official_source_url', '') or '').strip()
+        and getattr(course, 'verification_date', None) is not None
+    )
+
+    academic_status, academic_state, academic_reasons, academic_comparisons, has_academic_req, acad_missing_data = _evaluate_academic(
         profile, course
     )
-    english_status, english_reasons, english_comparisons, has_english_req = _evaluate_english(
-        profile, course
+    english_status, english_state, english_reasons, english_comparisons, has_english_req, eng_profile_missing = _evaluate_english(
+        profile, course, student_english_bands=student_english_bands
     )
+    prereq_state, prereq_missing_label, prereq_reason = _check_subject_prerequisites(profile, course)
     scholarship_status, scholarship_note, scholarship_items = _evaluate_scholarships(
         profile, course, scholarships=scholarships
     )
@@ -385,83 +548,105 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
     has_bachelor = _has_bachelor_background(profile)
     priority_level = Course.DEGREE_MASTERS if has_bachelor else Course.DEGREE_BACHELORS
     is_priority_degree = course.degree_level == priority_level
+    degree_mismatch = (
+        profile is not None
+        and (
+            (not has_bachelor and course.degree_level in (Course.DEGREE_MASTERS, Course.DEGREE_DOCTORAL))
+            or (has_bachelor and course.degree_level == Course.DEGREE_BACHELORS)
+        )
+    )
 
     subject_unmet = subject_match['applies'] and subject_match['subject_status'] == 'unmet'
     subject_score = subject_match.get('score', 0)
+    subj_cat = subject_match.get('category', '')
 
-    if academic_status == STATUS_NOT_ELIGIBLE or english_status == STATUS_NOT_ELIGIBLE or subject_unmet:
+    is_eligible_for_display = True
+    result_group = 'matched'
+
+    if degree_mismatch or subject_unmet:
         overall_status = STATUS_NOT_ELIGIBLE
-        if subject_unmet:
-            match_status = 'subject_not_met'
-            status_label = 'Subject Requirement Not Met'
-        elif academic_status == STATUS_NOT_ELIGIBLE:
-            match_status = 'academic_not_met'
-            status_label = 'Academic Requirement Not Met'
-        else:
-            match_status = 'english_not_met'
-            status_label = 'English Requirement Not Met'
-    elif academic_status == STATUS_ELIGIBLE and english_status == STATUS_ELIGIBLE:
+        is_eligible_for_display = False
+        result_group = 'excluded'
+        status_label = STATUS_LABELS[STATUS_NOT_ELIGIBLE]
+        internal_status = INTERNAL_DEGREE_NOT_ELIGIBLE if degree_mismatch else INTERNAL_SUBJECT_NOT_MET
+        match_status = 'degree_level_not_eligible' if degree_mismatch else 'subject_not_met'
+    elif academic_state == STATE_FAIL or english_state == STATE_FAIL:
+        # Band failure -> Requirements Not Met; pure numeric GPA/IELTS/PTE below threshold -> Improvement Required
+        is_band_fail = any('band' in c.get('label', '').lower() and not c.get('met') for c in english_comparisons)
+        overall_status = STATUS_NOT_ELIGIBLE if is_band_fail else STATUS_IMPROVEMENT_REQUIRED
+        is_eligible_for_display = False
+        result_group = 'excluded'
+        status_label = STATUS_LABELS[overall_status]
+        internal_status = INTERNAL_LANGUAGE_NOT_MET if english_state == STATE_FAIL else INTERNAL_ACADEMIC_NOT_MET
+        match_status = 'english_not_met' if english_state == STATE_FAIL else 'academic_not_met'
+    elif not has_verified_source:
+        # Never report Meets Verified Criteria when source URL, is_verified, or verification_date is missing
+        overall_status = STATUS_INSUFFICIENT_INFO
+        internal_status = INTERNAL_INSUFFICIENT
+        match_status = 'unverified_source'
+        status_label = STATUS_LABELS[STATUS_INSUFFICIENT_INFO]
+        result_group = 'verification'
+    elif acad_missing_data or (not has_academic_req and not has_english_req and not subject_match['applies']):
+        overall_status = STATUS_INSUFFICIENT_INFO
+        internal_status = INTERNAL_INSUFFICIENT
+        match_status = MATCH_NEEDS_VERIFICATION
+        status_label = STATUS_LABELS[STATUS_INSUFFICIENT_INFO]
+        result_group = 'verification'
+    elif eng_profile_missing or prereq_state == STATE_UNKNOWN or (
+        subject_match['applies'] and subj_cat == MATCH_SUBJECT_NOT_PROVIDED
+    ):
+        overall_status = STATUS_PROFILE_INCOMPLETE
+        internal_status = INTERNAL_PROFILE_INCOMPLETE
+        match_status = 'profile_incomplete'
+        status_label = STATUS_LABELS[STATUS_PROFILE_INCOMPLETE]
+        result_group = 'verification'
+    elif academic_state == STATE_PASS and english_state == STATE_PASS:
+        result_group = 'matched'
         if subject_match['applies']:
-            cat = subject_match['category']
-            if cat == MATCH_STRONG:
+            if subj_cat == MATCH_STRONG:
                 overall_status = STATUS_ELIGIBLE
+                internal_status = INTERNAL_MEETS
                 match_status = MATCH_STRONG
-                status_label = MATCH_CATEGORY_LABELS[MATCH_STRONG]
-            elif cat == MATCH_RELATED:
-                overall_status = STATUS_ELIGIBLE
-                match_status = MATCH_RELATED
-                status_label = MATCH_CATEGORY_LABELS[MATCH_RELATED]
-            elif cat == MATCH_SUBJECT_NOT_PROVIDED:
-                overall_status = STATUS_ELIGIBLE
-                match_status = MATCH_SUBJECT_NOT_PROVIDED
-                status_label = MATCH_CATEGORY_LABELS[MATCH_SUBJECT_NOT_PROVIDED]
-            elif cat == MATCH_POTENTIAL_ADDITIONAL:
+                status_label = STATUS_LABELS[STATUS_ELIGIBLE]
+            elif subj_cat in (MATCH_RELATED, MATCH_POTENTIAL_ADDITIONAL):
                 overall_status = STATUS_POTENTIALLY_ELIGIBLE
-                match_status = MATCH_POTENTIAL_ADDITIONAL
-                status_label = MATCH_CATEGORY_LABELS[MATCH_POTENTIAL_ADDITIONAL]
+                internal_status = INTERNAL_POTENTIAL
+                match_status = subj_cat
+                status_label = STATUS_LABELS[STATUS_POTENTIALLY_ELIGIBLE]
             else:
-                overall_status = STATUS_POTENTIALLY_ELIGIBLE
+                overall_status = STATUS_INSUFFICIENT_INFO
+                internal_status = INTERNAL_INSUFFICIENT
                 match_status = MATCH_NEEDS_VERIFICATION
-                status_label = MATCH_CATEGORY_LABELS[MATCH_NEEDS_VERIFICATION]
+                status_label = STATUS_LABELS[STATUS_INSUFFICIENT_INFO]
+                result_group = 'verification'
         else:
             overall_status = STATUS_ELIGIBLE
-            match_status = 'profile_match'
-            status_label = 'Profile Match'
-    elif not has_academic_req and not has_english_req:
-        if subject_match['applies'] and subject_match['category'] in (
-            MATCH_STRONG,
-            MATCH_RELATED,
-            MATCH_POTENTIAL_ADDITIONAL,
-        ):
-            overall_status = STATUS_POTENTIALLY_ELIGIBLE
-            match_status = subject_match['category']
-            status_label = (
-                MATCH_CATEGORY_LABELS[subject_match['category']]
-                if subject_match['category'] == MATCH_POTENTIAL_ADDITIONAL
-                else f"{subject_match['category_label']} (Conditional)"
-            )
-        elif subject_match['applies'] and subject_match['category'] == MATCH_NEEDS_VERIFICATION:
-            overall_status = STATUS_INSUFFICIENT_INFO
-            match_status = MATCH_NEEDS_VERIFICATION
-            status_label = MATCH_CATEGORY_LABELS[MATCH_NEEDS_VERIFICATION]
-        else:
-            overall_status = STATUS_INSUFFICIENT_INFO
-            match_status = 'insufficient_information'
-            status_label = 'Insufficient Information'
-    else:
+            internal_status = INTERNAL_MEETS
+            match_status = 'meets_verified_criteria'
+            status_label = STATUS_LABELS[STATUS_ELIGIBLE]
+    elif academic_state == STATE_PASS or english_state == STATE_PASS or (
+        subject_match['applies'] and subj_cat in (MATCH_STRONG, MATCH_RELATED, MATCH_POTENTIAL_ADDITIONAL)
+    ):
         overall_status = STATUS_POTENTIALLY_ELIGIBLE
-        if subject_match['applies'] and subject_match['category'] == MATCH_POTENTIAL_ADDITIONAL:
-            match_status = MATCH_POTENTIAL_ADDITIONAL
-            status_label = MATCH_CATEGORY_LABELS[MATCH_POTENTIAL_ADDITIONAL]
-        elif subject_match['applies'] and subject_match['category'] == MATCH_NEEDS_VERIFICATION:
-            match_status = MATCH_NEEDS_VERIFICATION
-            status_label = MATCH_CATEGORY_LABELS[MATCH_NEEDS_VERIFICATION]
-        else:
-            match_status = 'conditional_match'
-            status_label = 'Conditional Match'
+        internal_status = INTERNAL_POTENTIAL
+        match_status = subj_cat if subject_match['applies'] and subj_cat else 'potential_match'
+        status_label = STATUS_LABELS[STATUS_POTENTIALLY_ELIGIBLE]
+        result_group = 'matched'
+    else:
+        overall_status = STATUS_INSUFFICIENT_INFO
+        internal_status = INTERNAL_INSUFFICIENT
+        match_status = MATCH_NEEDS_VERIFICATION
+        status_label = STATUS_LABELS[STATUS_INSUFFICIENT_INFO]
+        result_group = 'verification'
 
     subject_reasons = list(subject_match.get('explanation') or []) if subject_match['applies'] else []
     reasons = subject_reasons + list(academic_reasons) + list(english_reasons)
+    if prereq_reason:
+        reasons.append(prereq_reason)
+    if not has_verified_source:
+        reasons.append(
+            'Official course verification is incomplete (missing verified flag, official source URL, or verification date).'
+        )
     if course.moi_policy in (Course.MOI_ACCEPTED, Course.MOI_CONDITIONAL) and (
         profile is None or not profile.has_english_test
     ):
@@ -470,36 +655,31 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
             f'Official MOI policy: {course.get_moi_policy_display()}{moi_note}. '
             'Confirm whether your Bangladeshi institution meets all published MOI conditions.'
         )
-    if course.subject_prerequisites or course.additional_requirements:
-        if overall_status == STATUS_ELIGIBLE:
-            reasons.append(
-                'Please verify additional course-specific prerequisites directly with the university.'
-            )
 
     if overall_status == STATUS_ELIGIBLE:
         if subject_match['applies'] and subject_match['explanation']:
             summary = subject_match['explanation'][0]
         else:
-            summary = 'Your provided profile matches the verified published requirements used in this assessment.'
+            summary = 'Your verified profile meets all published mandatory requirements checked for this course.'
+    elif overall_status == STATUS_PROFILE_INCOMPLETE:
+        summary = (
+            'Your profile is missing required details (such as English score, Subject/Major, band scores, '
+            'or prerequisite subject grades) needed to complete this check.'
+        )
     elif overall_status == STATUS_INSUFFICIENT_INFO:
         summary = (
-            'Available official requirements are currently insufficient for a reliable eligibility assessment. '
-            'Please check the official university website.'
+            'University course requirements or official source verification data are currently incomplete. '
+            'Please verify directly on the official university website.'
         )
     elif overall_status == STATUS_POTENTIALLY_ELIGIBLE:
-        if profile is not None and not profile.has_english_test:
-            summary = (
-                f"{subject_match['explanation'][0]} {NO_ENGLISH_NOTICE}"
-                if subject_match['applies'] and subject_match['explanation']
-                else NO_ENGLISH_NOTICE
-            )
-        elif subject_match['applies'] and subject_match['explanation']:
+        if subject_match['applies'] and subject_match['explanation']:
             summary = subject_match['explanation'][0]
         else:
             summary = (
-                'Your academic results appear aligned, but English proficiency, individual band scores, '
-                'or qualification criteria require verification.'
+                'Some published criteria align, while remaining academic or course-specific conditions require verification.'
             )
+    elif overall_status == STATUS_IMPROVEMENT_REQUIRED:
+        summary = 'One or more scores or GPAs in your profile are below the published minimum requirement.'
     else:
         if subject_unmet and subject_match['explanation']:
             summary = subject_match['explanation'][0]
@@ -525,20 +705,41 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
     missing_reqs = []
     if profile is not None and not profile.has_english_test:
         missing_reqs.append('English proficiency score (IELTS or PTE)')
-    if not has_academic_req:
+    elif eng_profile_missing:
+        missing_reqs.append('Individual English test band scores / matching test type')
+    if prereq_missing_label:
+        missing_reqs.append(prereq_missing_label)
+    if not has_academic_req or acad_missing_data:
         missing_reqs.append('Verified Bangladesh-equivalent academic threshold')
+    if not has_verified_source:
+        missing_reqs.append('Verified official course source & verification date')
     if subject_match['applies'] and subject_match.get('category') == MATCH_SUBJECT_NOT_PROVIDED:
-        missing_reqs.append("Bachelor's Subject / Major (optional)")
+        missing_reqs.append("Bachelor's Subject / Major")
+
+    checks = {
+        'source_verification': STATE_PASS if has_verified_source else STATE_UNKNOWN,
+        'academic': academic_state,
+        'english': english_state,
+        'prerequisites': prereq_state,
+        'subject': (
+            STATE_FAIL if subject_unmet
+            else (STATE_PASS if not subject_match['applies'] or subj_cat in (MATCH_STRONG, MATCH_RELATED, MATCH_POTENTIAL_ADDITIONAL) else STATE_UNKNOWN)
+        ),
+    }
 
     return {
         'course_id': course.pk,
         'overall_status': overall_status,
+        'internal_status': internal_status,
+        'result_group': result_group,
+        'is_eligible_for_display': is_eligible_for_display,
         'match_status': match_status,
         'status_label': status_label,
+        'checks': checks,
         'academic_status': academic_status,
-        'academic_status_label': STATUS_LABELS[academic_status],
+        'academic_status_label': STATUS_LABELS.get(academic_status, 'University Data Incomplete'),
         'english_status': english_status,
-        'english_status_label': STATUS_LABELS[english_status],
+        'english_status_label': STATUS_LABELS.get(english_status, 'University Data Incomplete'),
         'subject_status': subject_match['subject_status'],
         'subject_category': subject_match['category'],
         'subject_category_label': subject_match['category_label'],
@@ -561,46 +762,72 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
 
 
 def evaluate_university_recommendation(profile, university, courses, scholarships=None):
-    """Evaluate overall recommendation status and subject-aware sorting key for a university."""
+    """Evaluate separated program counts, deduped retained courses, and sorting key for a university."""
     has_bachelor = _has_bachelor_background(profile)
     priority_level = Course.DEGREE_MASTERS if has_bachelor else Course.DEGREE_BACHELORS
+    unique_courses = deduplicate_courses_in_memory(list(courses))
 
     course_evals = []
-    for course in courses:
+    for course in unique_courses:
+        if university is not None and getattr(course, 'university_id', None) == getattr(university, 'pk', None):
+            course.university = university
         course_scholarships = [
             s for s in (scholarships or []) if s.course_id in (None, course.pk)
         ]
         ev = evaluate_course_eligibility(profile, course, scholarships=course_scholarships)
         course_evals.append((course, ev))
 
-    priority_evals = [item for item in course_evals if item[0].degree_level == priority_level]
-    relevant_pool = priority_evals if priority_evals else course_evals
+    retained_pairs = [
+        (course, ev) for course, ev in course_evals
+        if profile is None or ev.get('is_eligible_for_display', True)
+    ]
+    retained_courses = [course for course, _ in retained_pairs]
 
-    eligible_count = sum(1 for _, ev in relevant_pool if ev['overall_status'] == STATUS_ELIGIBLE)
-    potential_count = sum(1 for _, ev in relevant_pool if ev['overall_status'] == STATUS_POTENTIALLY_ELIGIBLE)
-    insufficient_count = sum(1 for _, ev in relevant_pool if ev['overall_status'] == STATUS_INSUFFICIENT_INFO)
-    best_subject_score = max((ev.get('subject_score', 0) for _, ev in relevant_pool), default=0)
+    # Single source of truth for separated per-university counts (Task 5)
+    relevant_all = [
+        (course, ev) for course, ev in course_evals
+        if course.degree_level == priority_level
+    ] or course_evals
+    total_available_count = len(relevant_all)
+    verified_matches_count = sum(1 for _, ev in relevant_all if ev['overall_status'] == STATUS_ELIGIBLE)
+    potential_matches_count = sum(1 for _, ev in relevant_all if ev['overall_status'] == STATUS_POTENTIALLY_ELIGIBLE)
+    profile_incomplete_count = sum(1 for _, ev in relevant_all if ev['overall_status'] == STATUS_PROFILE_INCOMPLETE)
+    requirements_not_met_count = sum(
+        1 for _, ev in relevant_all
+        if ev['overall_status'] in (STATUS_NOT_ELIGIBLE, STATUS_IMPROVEMENT_REQUIRED)
+    )
+    insufficient_info_count = sum(1 for _, ev in relevant_all if ev['overall_status'] == STATUS_INSUFFICIENT_INFO)
+
+    matched_only_count = verified_matches_count + potential_matches_count
+    verification_group_count = profile_incomplete_count + insufficient_info_count
+    best_subject_score = max(
+        (ev.get('subject_score', 0) for _, ev in relevant_all if ev.get('is_eligible_for_display', True)),
+        default=0,
+    )
     strong_or_related_count = sum(
-        1 for _, ev in relevant_pool
-        if ev.get('subject_category') in (MATCH_STRONG, MATCH_RELATED)
+        1 for _, ev in relevant_all
+        if ev.get('is_eligible_for_display', True) and ev.get('subject_category') in (MATCH_STRONG, MATCH_RELATED)
     )
 
-    if eligible_count > 0:
+    if verified_matches_count > 0:
         uni_status = STATUS_ELIGIBLE
-    elif potential_count > 0:
+    elif potential_matches_count > 0:
         uni_status = STATUS_POTENTIALLY_ELIGIBLE
-    elif insufficient_count > 0 or not relevant_pool:
+    elif profile_incomplete_count > 0:
+        uni_status = STATUS_PROFILE_INCOMPLETE
+    elif insufficient_info_count > 0:
         uni_status = STATUS_INSUFFICIENT_INFO
     else:
         uni_status = STATUS_NOT_ELIGIBLE
+    uni_label = STATUS_LABELS[uni_status]
 
     rank_tuple = (
-        0 if priority_evals else 1,
+        0 if retained_pairs else 1,
         STATUS_PRIORITY[uni_status],
+        -verified_matches_count,
+        -potential_matches_count,
         -best_subject_score,
         -strong_or_related_count,
-        -eligible_count,
-        -potential_count,
         university.qs_ranking if university.qs_ranking is not None else 999999,
         university.name.lower(),
     )
@@ -608,24 +835,26 @@ def evaluate_university_recommendation(profile, university, courses, scholarship
     return {
         'university_id': university.slug,
         'overall_status': uni_status,
-        'match_status': (
-            'profile_match'
-            if uni_status == STATUS_ELIGIBLE
-            else 'conditional_match'
-            if uni_status == STATUS_POTENTIALLY_ELIGIBLE
-            else 'insufficient_information'
-            if uni_status == STATUS_INSUFFICIENT_INFO
-            else 'requirement_not_met'
-        ),
-        'status_label': STATUS_LABELS[uni_status],
-        'priority_courses_count': len(priority_evals),
-        'matching_courses_count': eligible_count + potential_count,
-        'total_courses_count': len(course_evals),
-        'eligible_count': eligible_count,
-        'potentially_eligible_count': potential_count,
+        'match_status': uni_status,
+        'status_label': uni_label,
+        'total_available_count': total_available_count,
+        'verified_matches_count': verified_matches_count,
+        'potential_matches_count': potential_matches_count,
+        'profile_incomplete_count': profile_incomplete_count,
+        'requirements_not_met_count': requirements_not_met_count,
+        'insufficient_info_count': insufficient_info_count,
+        'priority_courses_count': len([p for p in retained_pairs if p[0].degree_level == priority_level]),
+        'matching_courses_count': matched_only_count,
+        'matched_courses_count': matched_only_count,
+        'verification_courses_count': verification_group_count,
+        'total_courses_count': len(retained_courses),
+        'excluded_courses_count': requirements_not_met_count,
+        'eligible_count': verified_matches_count,
+        'potentially_eligible_count': potential_matches_count,
         'best_subject_score': best_subject_score,
         'strong_or_related_count': strong_or_related_count,
         'sort_key': rank_tuple,
+        'retained_courses': retained_courses,
         'course_evaluations': {course.pk: ev for course, ev in course_evals},
     }
 

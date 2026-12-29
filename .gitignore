@@ -31,3 +31,6 @@ Thumbs.db
 
 .vercel
 .env*
+
+# Local non-Git DB checkpoints & backups
+.local_backups/

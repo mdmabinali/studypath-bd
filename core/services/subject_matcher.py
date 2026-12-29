@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 
 from core.services.subject_taxonomy import normalize_subject
@@ -97,12 +98,40 @@ def _cluster_for_subject(canonical_name: str) -> str:
     return ''
 
 
-def _extract_candidate_subjects_from_text(text: str) -> list[str]:
-    """Split requirement prose/lists and extract all recognized canonical subjects."""
+@lru_cache(maxsize=1)
+def _compiled_subject_scan_patterns():
+    """Compile two mega-regexes once per process so course text scanning avoids 300x re.search loops."""
     from core.services.subject_taxonomy import _load_taxonomy_records
 
+    rows, _, _, _ = _load_taxonomy_records()
+    cand_to_canon = {}
+    abbr_to_canon = {}
+    for row in rows:
+        for cand in [row.canonical_name] + [s for s in (row.synonyms or []) if len(s) >= 5]:
+            cand_l = cand.lower().strip()
+            if len(cand_l) >= 5:
+                cand_to_canon.setdefault(cand_l, row.canonical_name)
+        for abbr in (row.abbreviations or []):
+            ab = abbr.strip()
+            if len(ab) >= 3 and ab.isupper():
+                abbr_to_canon.setdefault(ab, row.canonical_name)
+
+    cand_keys = sorted(cand_to_canon.keys(), key=len, reverse=True)
+    abbr_keys = sorted(abbr_to_canon.keys(), key=len, reverse=True)
+    cand_re = re.compile(
+        r'(?<![a-z])(?:' + '|'.join(re.escape(k) for k in cand_keys) + r')(?![a-z])'
+    ) if cand_keys else None
+    abbr_re = re.compile(
+        r'\b(?:' + '|'.join(re.escape(k) for k in abbr_keys) + r')\b'
+    ) if abbr_keys else None
+    return cand_re, cand_to_canon, abbr_re, abbr_to_canon
+
+
+@lru_cache(maxsize=4096)
+def _extract_candidate_subjects_cached(text: str) -> tuple[str, ...]:
+    """Split requirement prose/lists and extract all recognized canonical subjects (cached)."""
     if not text:
-        return []
+        return ()
     # Strip boilerplate English-proficiency clauses so "taught in English" / "English language" never becomes a degree subject
     sanitized_text = re.sub(
         r'\b(?:taught\s+in\s+english|english\s+(?:language|proficiency|test|ability|requirement|requirements|waiver|qualification|entry))\b',
@@ -123,30 +152,30 @@ def _extract_candidate_subjects_from_text(text: str) -> list[str]:
             seen.add(canon)
             found.append(canon)
 
-    lowered = sanitized_text.lower()
-    rows, _, _, _ = _load_taxonomy_records()
-    for row in rows:
-        if row.canonical_name in seen:
-            continue
-        candidates = [row.canonical_name] + [s for s in (row.synonyms or []) if len(s) >= 5]
-        matched = False
-        for cand in candidates:
-            cand_l = cand.lower().strip()
-            if len(cand_l) < 5:
-                continue
-            if re.search(rf'(?<![a-z]){re.escape(cand_l)}(?![a-z])', lowered):
-                matched = True
-                break
-        if not matched:
-            for abbr in (row.abbreviations or []):
-                ab = abbr.strip()
-                if len(ab) >= 3 and ab.isupper() and re.search(rf'\b{re.escape(ab)}\b', sanitized_text):
-                    matched = True
-                    break
-        if matched:
-            seen.add(row.canonical_name)
-            found.append(row.canonical_name)
-    return found
+    cand_re, cand_to_canon, abbr_re, abbr_to_canon = _compiled_subject_scan_patterns()
+    if cand_re is not None:
+        lowered = sanitized_text.lower()
+        for m in cand_re.finditer(lowered):
+            canon = cand_to_canon.get(m.group(0))
+            if canon and canon not in seen:
+                seen.add(canon)
+                found.append(canon)
+    if abbr_re is not None:
+        for m in abbr_re.finditer(sanitized_text):
+            canon = abbr_to_canon.get(m.group(0))
+            if canon and canon not in seen:
+                seen.add(canon)
+                found.append(canon)
+    return tuple(found)
+
+
+def _extract_candidate_subjects_from_text(text: str) -> list[str]:
+    return list(_extract_candidate_subjects_cached(text or ''))
+
+
+def clear_subject_matcher_cache():
+    _compiled_subject_scan_patterns.cache_clear()
+    _extract_candidate_subjects_cached.cache_clear()
 
 
 def extract_course_subject_rules(course, academic_requirements=None) -> dict:

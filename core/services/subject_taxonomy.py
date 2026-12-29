@@ -723,6 +723,86 @@ def _load_taxonomy_records():
 
 def clear_taxonomy_cache():
     _load_taxonomy_records.cache_clear()
+    _compiled_key_scan_matcher.cache_clear()
+    _normalize_subject_cached.cache_clear()
+    try:
+        from core.services.subject_matcher import clear_subject_matcher_cache
+        clear_subject_matcher_cache()
+    except Exception:
+        pass
+
+
+@lru_cache(maxsize=1)
+def _compiled_key_scan_matcher():
+    rows, _, _, _ = _load_taxonomy_records()
+    by_scan = {}
+    for row in rows:
+        for cand in [row.canonical_name] + list(row.synonyms or []):
+            cand_key = _canonical_key(cand)
+            if len(cand_key) >= 4:
+                by_scan.setdefault(cand_key, row)
+    ordered = sorted(by_scan.keys(), key=len, reverse=True)
+    if not ordered:
+        return None, {}
+    pattern = re.compile(r'(?:^|\s)(' + '|'.join(re.escape(k) for k in ordered) + r')(?=$|\s)')
+    return pattern, by_scan
+
+
+@lru_cache(maxsize=4096)
+def _normalize_subject_cached(raw: str) -> tuple:
+    """Cached tuple computation for subject normalization."""
+    if not raw:
+        return ('', '', None, '', '', '', '', ())
+
+    rows, by_exact, by_abbrev, by_synonym = _load_taxonomy_records()
+    lowered = raw.lower()
+    key = _canonical_key(raw)
+
+    match_obj = None
+    confidence = 'custom'
+
+    if lowered in by_exact or key in by_exact:
+        match_obj = by_exact.get(lowered) or by_exact.get(key)
+        confidence = 'exact'
+    elif lowered in by_abbrev or key in by_abbrev:
+        match_obj = by_abbrev.get(lowered) or by_abbrev.get(key)
+        confidence = 'abbreviation'
+    elif lowered in by_synonym or key in by_synonym:
+        match_obj = by_synonym.get(lowered) or by_synonym.get(key)
+        confidence = 'synonym'
+    else:
+        # Careful word-boundary match (longest canonical/synonym substring inside multi-word title like "BSc Honors in Software Engineering")
+        scan_re, by_scan = _compiled_key_scan_matcher()
+        best_score = 0
+        best_row = None
+        if scan_re is not None:
+            pos = 0
+            while pos < len(key):
+                m = scan_re.search(key, pos)
+                if not m:
+                    break
+                matched_key = m.group(1)
+                if len(matched_key) > best_score:
+                    best_score = len(matched_key)
+                    best_row = by_scan.get(matched_key)
+                pos = m.start(1) + 1
+        if best_row is not None:
+            match_obj = best_row
+            confidence = 'synonym'
+
+    if match_obj is not None:
+        return (
+            raw,
+            match_obj.canonical_name,
+            match_obj.pk,
+            match_obj.canonical_name,
+            match_obj.discipline,
+            match_obj.parent_discipline,
+            confidence,
+            tuple(match_obj.related_disciplines or []),
+        )
+
+    return (raw, raw, None, '', '', '', 'custom', ())
 
 
 def normalize_subject(raw_text: str) -> dict:
@@ -746,61 +826,16 @@ def normalize_subject(raw_text: str) -> dict:
             'related_disciplines': [],
         }
 
-    rows, by_exact, by_abbrev, by_synonym = _load_taxonomy_records()
-    lowered = raw.lower()
-    key = _canonical_key(raw)
-
-    match_obj = None
-    confidence = 'custom'
-
-    if lowered in by_exact or key in by_exact:
-        match_obj = by_exact.get(lowered) or by_exact.get(key)
-        confidence = 'exact'
-    elif lowered in by_abbrev or key in by_abbrev:
-        match_obj = by_abbrev.get(lowered) or by_abbrev.get(key)
-        confidence = 'abbreviation'
-    elif lowered in by_synonym or key in by_synonym:
-        match_obj = by_synonym.get(lowered) or by_synonym.get(key)
-        confidence = 'synonym'
-    else:
-        # Careful word-boundary match (longest canonical/synonym substring inside multi-word title like "BSc Honors in Software Engineering")
-        best_score = 0
-        best_row = None
-        for row in rows:
-            candidates = [row.canonical_name] + list(row.synonyms or [])
-            for cand in candidates:
-                cand_key = _canonical_key(cand)
-                if len(cand_key) < 4:
-                    continue
-                if re.search(rf'(?:^|\s){re.escape(cand_key)}(?:$|\s)', key):
-                    if len(cand_key) > best_score:
-                        best_score = len(cand_key)
-                        best_row = row
-        if best_row is not None:
-            match_obj = best_row
-            confidence = 'synonym'
-
-    if match_obj is not None:
-        return {
-            'raw': raw,
-            'normalized': match_obj.canonical_name,
-            'taxonomy_id': match_obj.pk,
-            'canonical_name': match_obj.canonical_name,
-            'discipline': match_obj.discipline,
-            'parent_discipline': match_obj.parent_discipline,
-            'confidence': confidence,
-            'related_disciplines': list(match_obj.related_disciplines or []),
-        }
-
+    r_raw, norm_val, tax_id, canon, disc, pdisc, conf, rel = _normalize_subject_cached(raw)
     return {
-        'raw': raw,
-        'normalized': raw,
-        'taxonomy_id': None,
-        'canonical_name': '',
-        'discipline': '',
-        'parent_discipline': '',
-        'confidence': 'custom',
-        'related_disciplines': [],
+        'raw': r_raw,
+        'normalized': norm_val,
+        'taxonomy_id': tax_id,
+        'canonical_name': canon,
+        'discipline': disc,
+        'parent_discipline': pdisc,
+        'confidence': conf,
+        'related_disciplines': list(rel),
     }
 
 
