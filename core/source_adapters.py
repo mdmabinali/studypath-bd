@@ -280,6 +280,24 @@ def extract_university_metadata_from_html(html_text, base_url):
             '/apply' in low or 'how-to-apply' in low or 'apply now' in txt
         ):
             metadata['application_portal_url'] = abs_url
+        if 'admission_contact_email' not in metadata and href.lower().startswith('mailto:'):
+            cand_mail = href[7:].split('?')[0].strip().lower()
+            if '@' in cand_mail and any(k in cand_mail for k in ('admis', 'intl', 'international', 'enquir', 'info', 'study', 'global')):
+                metadata['admission_contact_email'] = cand_mail[:254]
+
+    if html_text:
+        m_est = re.search(
+            r'\b(?:established|founded)(?:\s+in)?\s+(1[0-9]{3}|20[0-2][0-9])\b',
+            html_text,
+            re.I,
+        )
+        if m_est:
+            try:
+                yr = int(m_est.group(1))
+                if 1000 <= yr <= date.today().year:
+                    metadata['established_year'] = yr
+            except ValueError:
+                pass
 
     # Safe same-domain logo detection from JSON-LD
     for raw_ld in parser.json_ld_blocks:
@@ -631,7 +649,7 @@ def generate_full_database_quality_audit():
             .filter(ac=0)
             .count()
         )
-        missing_logos = active_unis.filter(logo_url='').exclude(logo_status='downloaded').count()
+        missing_logos = active_unis.filter(logo_url='').exclude(logo_status=University.LOGO_VERIFIED_LOCAL).count()
         missing_campus_uni_ids = set(
             active_unis.filter(campus_location='', city='', state_province='')
             .exclude(campuses__isnull=False)
@@ -664,10 +682,16 @@ def generate_full_database_quality_audit():
                 course__university__country=c,
                 course__is_active=True,
                 course__is_approved=True,
+                course__is_duplicate_merged=False,
                 applicant_country__iexact='Bangladesh',
             ).values_list('course_id', flat=True)
         )
-        missing_bd = courses.exclude(id__in=bd_rule_course_ids).count()
+        bd_direct_ids = set(
+            courses.filter(Q(min_hsc_gpa__isnull=False) | Q(min_bachelor_cgpa__isnull=False))
+            .values_list('id', flat=True)
+        )
+        bd_covered_cnt = len(bd_rule_course_ids | bd_direct_ids)
+        missing_bd = max(0, total_c - bd_covered_cnt)
         missing_intakes = courses.filter(intake='').count()
         missing_campus_courses = courses.filter(campus='', university_id__in=missing_campus_uni_ids).count()
         missing_sources = courses.filter(official_source_url='').count()
@@ -680,10 +704,26 @@ def generate_full_database_quality_audit():
         ).count()
 
         duplicates_merged = Course.objects.filter(university__country=c, is_duplicate_merged=True).count()
-        outdated = courses.filter(Q(verification_date__isnull=True) | Q(verification_date__lt=stale_cutoff)).count()
-        pending_verif = CourseSyncDraft.objects.filter(
+        outdated = courses.filter(
+            Q(verification_date__isnull=True)
+            | Q(verification_date__lt=stale_cutoff)
+            | Q(verification_status=Course.VERIF_OUTDATED)
+        ).count()
+        pending_drafts_only = CourseSyncDraft.objects.filter(
             university__country=c, status=CourseSyncDraft.STATUS_PENDING
-        ).count() + Course.objects.filter(university__country=c, is_active=True, is_approved=False).count()
+        ).count()
+        unapproved_courses = Course.objects.filter(
+            university__country=c, is_active=True, is_approved=False
+        ).count()
+        pending_verif = pending_drafts_only + unapproved_courses
+        verified_logos_cnt = active_unis.filter(
+            Q(logo_status=University.LOGO_VERIFIED_LOCAL) | ~Q(logo_url='')
+        ).count()
+        qs_ranked_cnt = active_unis.filter(qs_ranking__isnull=False).count()
+        restricted_unis_cnt = active_unis.filter(
+            Q(last_sync_status='blocked') | Q(verification_status=University.VERIF_RESTRICTED)
+        ).count()
+        failed_unis_cnt = active_unis.filter(last_sync_status='failed').count()
 
         filled_slots = (
             max(0, total_c - missing_tuition)
@@ -695,6 +735,8 @@ def generate_full_database_quality_audit():
 
         report.append({
             'country': c.name,
+            'country_id': c.pk,
+            'auto_sync_enabled': c.auto_sync_enabled,
             'authoritative_scope': cov.authoritative_institution_count if cov else None,
             'total_recognized': recognized,
             'verified_domains': verified_domains,
@@ -703,18 +745,26 @@ def generate_full_database_quality_audit():
             'bachelors_courses': b_cnt,
             'masters_courses': m_cnt,
             'total_active_courses': total_c,
+            'verified_logos': verified_logos_cnt,
             'missing_logos': missing_logos,
+            'qs_ranked': qs_ranked_cnt,
             'missing_tuition': missing_tuition,
             'missing_scholarships_unis': missing_scholarships_unis,
             'missing_english': missing_eng,
             'missing_academic': missing_academic,
+            'bd_rules_covered': bd_covered_cnt,
             'missing_bangladesh_requirements': missing_bd,
             'missing_intakes': missing_intakes,
             'missing_campus_courses': missing_campus_courses,
             'missing_source_urls': missing_sources,
             'duplicate_records_merged': duplicates_merged,
             'outdated_records': outdated,
+            'restricted_websites': restricted_unis_cnt,
+            'failed_websites': failed_unis_cnt,
+            'pending_drafts_only': pending_drafts_only,
+            'unapproved_courses': unapproved_courses,
             'pending_verification_records': pending_verif,
+            'last_reconciled_at': cov.last_reconciled_at if cov else None,
             'completion_percent': completion_pct,
         })
     return report

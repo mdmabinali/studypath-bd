@@ -2,50 +2,79 @@
 {% load i18n %}
 
 {% block content %}
+{% if summary.sync_control_state == 'running' %}<meta http-equiv="refresh" content="15">{% endif %}
 <div id="content-main">
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:18px;">
-    <h1 style="margin:0;">StudyPath BD — Data Quality Dashboard</h1>
+    <div>
+      <h1 style="margin:0;">StudyPath BD — Autonomous Data Quality &amp; Sync Dashboard</h1>
+      <small style="color:#666;">Engine State: <strong>{{ summary.sync_control_state|upper }}</strong>{% if summary.checkpoint_notes %} · {{ summary.checkpoint_notes }}{% endif %}{% if summary.last_checkpoint %} · Last Checkpoint: {{ summary.last_checkpoint.finished_at|date:"Y-m-d H:i" }}{% endif %}</small>
+    </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <a class="button" href="{% url 'admin:core_course_export_missing_xlsx' %}">Export Missing Data (.xlsx)</a>
-      <a class="button" href="{% url 'admin:core_course_import_csv' %}">Import Corrected CSV / Excel (.xlsx)</a>
+      <a class="button" href="{% url 'admin:core_course_import_csv' %}">Import CSV / Excel (Backup)</a>
       <a class="button" href="{% url 'admin:core_coursesyncdraft_changelist' %}?status__exact=pending">Review Drafts ({{ summary.pending_drafts }})</a>
       <a class="button" href="{% url 'admin:core_pendingcoursechange_changelist' %}">Review Changes</a>
       <a class="button" href="{% url 'admin:core_lockedfieldpolicy_changelist' %}">Locked Fields</a>
+      <a class="button" href="{% url 'admin:core_crawlqueuetask_changelist' %}">Queue ({{ summary.pending_queue_tasks }} Pending)</a>
       <a class="button" href="{% url 'admin:core_coursechangehistory_changelist' %}">Restore History</a>
     </div>
   </div>
 
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin-bottom:22px;">
-    <div class="module" style="padding:12px;"><strong>Universities</strong><div style="font-size:22px;font-weight:700;">{{ summary.total_universities }}</div><small>Verified: {{ summary.verified_universities }} · No Courses: {{ summary.unis_without_courses }}</small></div>
-    <div class="module" style="padding:12px;"><strong>Missing Logos</strong><div style="font-size:22px;font-weight:700;">{{ summary.missing_logos }}</div><small>Active universities without verified logo</small></div>
-    <div class="module" style="padding:12px;"><strong>Missing Tuition</strong><div style="font-size:22px;font-weight:700;">{{ summary.missing_tuition }}</div><small>Out of {{ summary.total_courses }} active courses</small></div>
-    <div class="module" style="padding:12px;"><strong>Missing English</strong><div style="font-size:22px;font-weight:700;">{{ summary.missing_ielts }} IELTS / {{ summary.missing_pte }} PTE</div><small>Program-level scores missing</small></div>
-    <div class="module" style="padding:12px;"><strong>Missing BD Rules</strong><div style="font-size:22px;font-weight:700;">{{ summary.missing_bangladesh }}</div><small>Courses without Bangladesh-specific criteria</small></div>
-    <div class="module" style="padding:12px;"><strong>Missing Intakes / Sources</strong><div style="font-size:22px;font-weight:700;">{{ summary.missing_intakes }} / {{ summary.missing_sources }}</div><small>Scholarships missing on {{ summary.missing_scholarships_unis }} unis</small></div>
-    <div class="module" style="padding:12px;"><strong>Queue &amp; Quality</strong><div style="font-size:22px;font-weight:700;">{{ summary.pending_drafts }} Pending</div><small>Outdated: {{ summary.outdated_records }} · Duplicates: {{ summary.duplicate_records }} · Failed Tasks: {{ summary.failed_tasks }}</small></div>
-    <div class="module" style="padding:12px;"><strong>Last Sync</strong><div style="font-size:15px;font-weight:700;margin-top:4px;">{% if summary.last_sync %}{{ summary.last_sync|date:"Y-m-d H:i" }}{% else %}Never run{% endif %}</div><small>Auto daily sync: {% if summary.daily_sync_enabled %}Enabled{% else %}Disabled{% endif %}</small></div>
+    <div class="module" style="padding:12px;"><strong>Universities</strong><div style="font-size:22px;font-weight:700;">{{ summary.total_universities }}</div><small>Verified Domains: {{ summary.verified_domains }} · No Courses: {{ summary.unis_without_courses }}</small></div>
+    <div class="module" style="padding:12px;"><strong>Logos &amp; QS Ranked</strong><div style="font-size:22px;font-weight:700;">{{ summary.verified_logos }} / {{ summary.qs_ranked }}</div><small>Missing Logos: {{ summary.missing_logos }}</small></div>
+    <div class="module" style="padding:12px;"><strong>Active Courses</strong><div style="font-size:22px;font-weight:700;">{{ summary.total_courses }}</div><small>Fees OK: {{ summary.tuition_covered }} · Missing: {{ summary.missing_tuition }}</small></div>
+    <div class="module" style="padding:12px;"><strong>English &amp; BD Rules</strong><div style="font-size:22px;font-weight:700;">{{ summary.english_covered }} / {{ summary.bd_rules_covered }}</div><small>Missing IELTS: {{ summary.missing_ielts }} · PTE: {{ summary.missing_pte }} · BD: {{ summary.missing_bangladesh }}</small></div>
+    <div class="module" style="padding:12px;"><strong>Queue Progress</strong><div style="font-size:20px;font-weight:700;">{{ summary.completed_tasks }} / {{ summary.total_tasks }} Done</div><small>Running: {{ summary.running_tasks }} · Pending: {{ summary.pending_queue_tasks }} · Est: {{ summary.est_remaining_minutes }}m</small></div>
+    <div class="module" style="padding:12px;"><strong>Drafts vs Unapproved</strong><div style="font-size:22px;font-weight:700;">{{ summary.pending_drafts }} / {{ summary.unapproved_courses }}</div><small>Global Pending Drafts vs Unapproved Courses</small></div>
+    <div class="module" style="padding:12px;"><strong>Queue / Site Health</strong><div style="font-size:20px;font-weight:700;">Blocked {{ summary.blocked_tasks }} / Failed {{ summary.failed_tasks }}</div><small>Site Blocks: {{ summary.restricted_websites }} · Failures: {{ summary.failed_websites }} · Dups: {{ summary.duplicate_records }}</small></div>
+    <div class="module" style="padding:12px;"><strong>Sync Schedule</strong><div style="font-size:14px;font-weight:700;margin-top:4px;">Last: {% if summary.last_sync %}{{ summary.last_sync|date:"Y-m-d H:i" }}{% else %}Never{% endif %}</div><small>Next: {% if summary.next_sync %}{{ summary.next_sync|date:"Y-m-d H:i" }}{% else %}Manual{% endif %} · Auto: {% if summary.daily_sync_enabled %}ON{% else %}OFF{% endif %}</small></div>
   </div>
 
   <div class="module" style="padding:16px;margin-bottom:22px;">
-    <h2>Quick Administrator Actions</h2>
-    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;">
+    <h2>Optional Administrator Automation Controls (No Manual Data Entry Required)</h2>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px;">
+      <form method="post" action="" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        {% csrf_token %}
+        <input type="hidden" name="action_type" value="discover_country">
+        <label for="id_country_scan"><strong>Discover Universities &amp; Domains:</strong></label>
+        <select name="country_id" id="id_country_scan">
+          <option value="">All 6 Countries (Global Discovery)</option>
+          {% for c in countries %}
+          <option value="{{ c.pk }}">{{ c.name }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="button default">Start Automated Discovery</button>
+      </form>
+      <form method="post" action="" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        {% csrf_token %}
+        <input type="hidden" name="action_type" value="enqueue_missing">
+        <select name="country_id">
+          <option value="">All Countries</option>
+          {% for c in countries %}
+          <option value="{{ c.pk }}">{{ c.name }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="button">Update Missing Info (Enqueue Queue)</button>
+      </form>
+    </div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
       <form method="post" action="" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         {% csrf_token %}
         <input type="hidden" name="action_type" value="scan_university">
-        <label for="id_scan_uni"><strong>Scan / Discover / Enrich University:</strong></label>
+        <label for="id_scan_uni"><strong>Scan Single University:</strong></label>
         <select name="university_id" id="id_scan_uni" required>
           <option value="">-- Select University --</option>
           {% for u in universities_for_scan %}
           <option value="{{ u.pk }}">{{ u.country.name }} — {{ u.name }}</option>
           {% endfor %}
         </select>
-        <button type="submit" class="button default">Run Scan &amp; Discover Courses</button>
+        <button type="submit" class="button">Scan Selected University</button>
       </form>
-      <form method="post" action="">
-        {% csrf_token %}
-        <input type="hidden" name="action_type" value="retry_failed">
-        <button type="submit" class="button">Retry Failed Queue Tasks ({{ summary.failed_tasks }})</button>
-      </form>
+      <form method="post" action="">{% csrf_token %}<input type="hidden" name="action_type" value="resume_sync"><button type="submit" class="button default">Resume Scan ({{ summary.pending_queue_tasks }})</button></form>
+      <form method="post" action="">{% csrf_token %}<input type="hidden" name="action_type" value="retry_failed"><button type="submit" class="button">Retry Failed Tasks ({{ summary.failed_tasks }})</button></form>
+      <form method="post" action="">{% csrf_token %}<input type="hidden" name="action_type" value="pause_sync"><button type="submit" class="button">Pause Sync</button></form>
+      <form method="post" action="">{% csrf_token %}<input type="hidden" name="action_type" value="stop_sync"><button type="submit" class="button">Stop Sync</button></form>
     </div>
   </div>
 
@@ -56,16 +85,17 @@
         <tr>
           <th>Country</th>
           <th>Auth Scope</th>
-          <th>Recognized / Active</th>
+          <th>Discovered / Domains</th>
           <th>No Courses</th>
-          <th>Missing Logos</th>
-          <th>Bachelor's / Master's</th>
+          <th>Logos (OK / Miss)</th>
+          <th>QS Ranked</th>
+          <th>B / M Courses</th>
           <th>Missing Tuition</th>
           <th>Missing English</th>
-          <th>Missing BD Rules</th>
-          <th>Missing Intakes</th>
-          <th>Missing Sources</th>
-          <th>Pending</th>
+          <th>Missing BD</th>
+          <th>Outdated / Dup</th>
+          <th>Restricted / Failed</th>
+          <th>Drafts</th>
           <th>Completion %</th>
         </tr>
       </thead>
@@ -74,17 +104,23 @@
         <tr>
           <td><strong>{{ row.country }}</strong></td>
           <td>{{ row.authoritative_scope|default:"—" }}</td>
-          <td>{{ row.total_recognized }} / {{ row.active_universities }}</td>
+          <td>{{ row.active_universities }} / {{ row.verified_domains }}</td>
           <td>{{ row.universities_without_courses }}</td>
-          <td>{{ row.missing_logos }}</td>
+          <td>{{ row.verified_logos }} / {{ row.missing_logos }}</td>
+          <td>{{ row.qs_ranked }}</td>
           <td>{{ row.bachelors_courses }} / {{ row.masters_courses }}</td>
           <td>{{ row.missing_tuition }}</td>
           <td>{{ row.missing_english }}</td>
           <td>{{ row.missing_bangladesh_requirements }}</td>
-          <td>{{ row.missing_intakes }}</td>
-          <td>{{ row.missing_source_urls }}</td>
-          <td>{{ row.pending_verification_records }}</td>
-          <td><strong>{{ row.completion_percent }}%</strong></td>
+          <td>{{ row.outdated_records }} / {{ row.duplicate_records_merged }}</td>
+          <td>{{ row.restricted_websites }} / {{ row.failed_websites }}</td>
+          <td>{{ row.pending_drafts_only }}</td>
+          <td style="min-width:110px;">
+            <div style="background:#e9ecef;border-radius:4px;height:10px;width:100%;overflow:hidden;margin-bottom:3px;">
+              <div style="background:#198754;height:100%;width:{{ row.completion_percent }}%;"></div>
+            </div>
+            <strong>{{ row.completion_percent }}%</strong>
+          </td>
         </tr>
         {% endfor %}
       </tbody>

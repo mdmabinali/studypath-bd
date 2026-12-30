@@ -2,6 +2,7 @@ asgiref==3.13.0
 dj-database-url==3.2.0
 Django==5.2.20
 psycopg[binary]==3.3.11
+pypdf==7.4.2
 sqlparse==0.6.1
 tzdata==2026.6
 whitenoise==6.12.0

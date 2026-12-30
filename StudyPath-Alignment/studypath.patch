@@ -1,0 +1,312 @@
+diff --git a/static/core/js/app.js b/static/core/js/app.js
+index af105d2..7c1d557 100644
+--- a/static/core/js/app.js
++++ b/static/core/js/app.js
+@@ -31,7 +31,6 @@ let courseSearchTimer = null;
+ let uniFetchController = null;
+ let courseFetchController = null;
+ let autoFetchController = null;
+-const uniDetailCache = new Map();
+ const courseDetailCache = new Map();
+ 
+ const get = id => document.getElementById(id);
+@@ -58,7 +57,6 @@ function formatDateDMY(isoDate) {
+ 
+ function applyCatalogPayload(payload) {
+   if (!payload || typeof payload !== 'object') return;
+-  uniDetailCache.clear();
+   courseDetailCache.clear();
+   catalogPayload = payload;
+   countries = payload.countries || [];
+@@ -120,7 +118,7 @@ function uniInitials(name) {
+   return String(name || '')
+     .replace(/^The\s+/i, '')
+     .split(/\s+/)
+-    .filter(Boolean)
++    .filter(w => w && !/^(of|the|and|&)$/i.test(w))
+     .map(w => w[0])
+     .slice(0, 2)
+     .join('')
+@@ -129,7 +127,7 @@ function uniInitials(name) {
+ 
+ function safeMediaOrHttpUrl(url) {
+   const value = String(url || '').trim();
+-  return /^(?:\/static\/|https?:\/\/)/i.test(value) ? value : '';
++  return /^(?:\/(?:static|media)\/|https?:\/\/)/i.test(value) ? value : '';
+ }
+ 
+ function uniLogoHtml(uni) {
+@@ -138,7 +136,7 @@ function uniLogoHtml(uni) {
+   if (!logo) {
+     return `<div class="unilogo" aria-hidden="true">${initials}</div>`;
+   }
+-  return `<div class="unilogo"><img src="${escapeHtml(logo)}" alt="${escapeHtml(uni.name)} logo" width="48" height="48" loading="lazy" decoding="async" onerror="this.parentElement.textContent='${initials}'"></div>`;
++  return `<div class="unilogo"><img src="${escapeHtml(logo)}" alt="${escapeHtml(uni.name)} logo" width="48" height="48" loading="lazy" decoding="async" data-initials="${initials}" onerror="this.parentElement.textContent=this.dataset.initials"></div>`;
+ }
+ 
+ function updateProfileAccess() {
+@@ -240,6 +238,14 @@ try {
+ const profileLoadedPromise = loadCurrentProfile();
+ 
+ async function go(id) {
++  if (id !== 'universityDetail') {
++    if (courseFetchController) courseFetchController.abort();
++    if (courseSearchTimer) clearTimeout(courseSearchTimer);
++  }
++  if (id !== 'universities') {
++    if (uniFetchController) uniFetchController.abort();
++    if (uniSearchTimer) clearTimeout(uniSearchTimer);
++  }
+   if (id !== 'home' && id !== 'form') {
+     await profileLoadedPromise;
+   }
+@@ -330,7 +336,6 @@ get('profileForm').addEventListener('submit', async e => {
+     }
+ 
+     profile = data.profile;
+-    uniDetailCache.clear();
+     courseDetailCache.clear();
+     if (data.catalog) {
+       applyCatalogPayload(data.catalog);
+@@ -535,6 +540,16 @@ function debouncedUniSearch() {
+   }, 250);
+ }
+ 
++function locationLabel(...parts) {
++  const seen = new Set();
++  return parts.filter(Boolean).join(',').split(',').map(part => part.trim()).filter(part => {
++    const key = part.toLowerCase();
++    if (!key || seen.has(key)) return false;
++    seen.add(key);
++    return true;
++  }).join(', ');
++}
++
+ function renderUniversityCardsList(list, countryLabel) {
+   get('uniList').innerHTML = list.length ? list.map(u => {
+     const rankDisplay = u.qs_rank_display || (u.qs_ranking ? '#' + u.qs_ranking : '');
+@@ -557,7 +572,7 @@ function renderUniversityCardsList(list, countryLabel) {
+     const statusBadge = rec
+       ? `<span class="${badgeClass(rec.overall_status)}">${escapeHtml(rec.status_label)}</span>`
+       : '';
+-    const locationText = [u.city || u.location, u.state_province].filter(Boolean).join(', ');
++    const locationText = locationLabel(u.city || u.location, u.state_province);
+ 
+     return `
+       <button class="uni" data-uni="${escapeHtml(u.id)}">
+@@ -579,7 +594,7 @@ function renderUniversityCardsList(list, countryLabel) {
+   }).join('') : `<div class="empty">No matching courses were found for your current profile in this destination. You can update your profile or explore another destination.<div style="margin-top:12px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><button type="button" class="pagination-btn" onclick="editProfile()">Edit profile</button><button type="button" class="pagination-btn" onclick="go('countries')">Explore destinations</button></div></div>`;
+ 
+   document.querySelectorAll('[data-uni]').forEach(b => b.addEventListener('click', () => {
+-    openUniversityDetail(b.dataset.uni);
++    openUniversityDetail(list.find(u => u.id === b.dataset.uni));
+   }));
+ }
+ 
+@@ -629,43 +644,17 @@ function debouncedCourseSearch() {
+   }, 220);
+ }
+ 
+-async function openUniversityDetail(uniSlug) {
++function openUniversityDetail(university) {
++  if (!university) return;
++  if (courseSearchTimer) clearTimeout(courseSearchTimer);
+   coursePage = 1;
+   const searchEl = get('courseSearch');
+   if (searchEl) searchEl.value = '';
+ 
+-  const cacheKey = `${studyLevel()}:${uniSlug}`;
+-  const cachedDetail = uniDetailCache.get(cacheKey);
+-  if (cachedDetail) {
+-    currentUni = cachedDetail;
+-    go('universityDetail');
+-    return;
+-  }
+-  const fallback = universityData.find(u => u.id === uniSlug) || null;
+-  if (fallback) {
+-    currentUni = fallback;
+-    go('universityDetail');
+-  }
+-  try {
+-    const res = await fetch(`/api/universities/${encodeURIComponent(uniSlug)}/?include_courses=0`, {
+-      credentials: 'same-origin',
+-      cache: 'no-store'
+-    });
+-    if (res.ok) {
+-      const data = await res.json();
+-      if (data && data.ok && data.university) {
+-        uniDetailCache.set(cacheKey, data.university);
+-        currentUni = data.university;
+-        if (get('universityDetail').classList.contains('active')) {
+-          renderUniversity();
+-        } else if (!fallback) {
+-          go('universityDetail');
+-        }
+-      }
+-    }
+-  } catch (err) {
+-    /* Fallback already rendered if present. */
+-  }
++  // Both catalog and list responses already use _serialize_university_dict.
++  // Keep the paginated courses separate from the original catalog object.
++  currentUni = { ...university };
++  go('universityDetail');
+ }
+ 
+ async function renderUniversities() {
+@@ -685,6 +674,7 @@ async function renderUniversities() {
+     uniFetchController.abort();
+   }
+   uniFetchController = new AbortController();
++  const { signal } = uniFetchController;
+ 
+   const params = new URLSearchParams({
+     country: currentCountry || '',
+@@ -697,10 +687,11 @@ async function renderUniversities() {
+     const response = await fetch(`/api/universities/?${params.toString()}`, {
+       credentials: 'same-origin',
+       cache: 'no-store',
+-      signal: uniFetchController.signal
++      signal
+     });
+     if (response.ok) {
+       const payload = await response.json();
++      if (signal.aborted) return;
+       if (payload && payload.ok && Array.isArray(payload.results)) {
+         renderUniversityCardsList(payload.results, countryLabel);
+         renderUniPagination(payload);
+@@ -711,6 +702,7 @@ async function renderUniversities() {
+     if (err && err.name === 'AbortError') return;
+   }
+ 
++  if (signal.aborted) return;
+   const fallbackList = universityData.filter(u => {
+     if (u.country !== currentCountry) return false;
+     const textMatch = !q
+@@ -745,7 +737,9 @@ function renderUniversity() {
+     ? `<a href="${escapeHtml(websiteUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(websiteUrl)} ↗</a>`
+     : '';
+ 
+-  const admissionUrl = safeHttpUrl(currentUni.admission_website || currentUni.international_page_url);
++  const admissionUrl = [currentUni.admission_website, currentUni.international_page_url]
++    .map(safeHttpUrl)
++    .find(url => url && url.replace(/\/+$/, '') !== websiteUrl.replace(/\/+$/, ''));
+   const admissionHtml = admissionUrl
+     ? `<a href="${escapeHtml(admissionUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(admissionUrl)} ↗</a>`
+     : '';
+@@ -760,9 +754,9 @@ function renderUniversity() {
+     : '';
+ 
+   const campusesList = (currentUni.campuses || [])
+-    .map(cp => [cp.name, cp.city, cp.state_province].filter(Boolean).join(', '))
++    .map(cp => locationLabel(cp.name, cp.city, cp.state_province))
+     .filter(Boolean);
+-  const baseLocation = [currentUni.location || currentUni.city, currentUni.state_province].filter(Boolean).join(', ');
++  const baseLocation = locationLabel(currentUni.location || currentUni.city, currentUni.state_province);
+   const locationDisplay = campusesList.length ? campusesList.join(' | ') : baseLocation;
+ 
+   const recogUrl = safeHttpUrl(currentUni.recognition_source_url);
+@@ -773,13 +767,13 @@ function renderUniversity() {
+     : '';
+ 
+   const uniBoxes = [
+-    infoBoxHtml('1. Campus location(s)', locationDisplay ? escapeHtml(locationDisplay) : ''),
+-    infoBoxHtml('2. Official website', websiteHtml),
+-    infoBoxHtml('3. QS world ranking', qsHtml),
+-    infoBoxHtml('4. Official international admissions', admissionHtml),
+-    infoBoxHtml('5. Official application portal', applyHtml),
+-    infoBoxHtml('6. Institutional recognition source', recognitionHtml),
+-    infoBoxHtml('7. Last verified date', verifiedText)
++    infoBoxHtml('Campus location(s)', locationDisplay ? escapeHtml(locationDisplay) : ''),
++    infoBoxHtml('Official website', websiteHtml),
++    infoBoxHtml('QS world ranking', qsHtml),
++    infoBoxHtml('Official international admissions', admissionHtml),
++    infoBoxHtml('Official application portal', applyHtml),
++    infoBoxHtml('Institutional recognition source', recognitionHtml),
++    infoBoxHtml('Last verified date', verifiedText)
+   ].filter(Boolean).join('');
+ 
+   get('universityPanel').innerHTML = `
+@@ -788,7 +782,7 @@ function renderUniversity() {
+       <div>
+         <div class="eyebrow">UNIVERSITY PROFILE</div>
+         <h2 style="margin:10px 0 4px">${escapeHtml(currentUni.name)}${currentUni.local_name ? ` <small style="font-weight:500;color:#687895">(${escapeHtml(currentUni.local_name)})</small>` : ''}</h2>
+-        <p class="secondary" style="margin:0">📍 ${escapeHtml(baseLocation ? baseLocation + ', ' + currentUni.country : currentUni.country)}</p>
++        <p class="secondary" style="margin:0">📍 ${escapeHtml(locationLabel(baseLocation, currentUni.country))}</p>
+       </div>
+     </div>
+     ${uniBoxes ? `<div class="infogrid">${uniBoxes}</div>` : ''}
+@@ -923,6 +917,7 @@ async function renderUniversityCourses() {
+     courseFetchController.abort();
+   }
+   courseFetchController = new AbortController();
++  const { signal } = courseFetchController;
+ 
+   const params = new URLSearchParams({
+     page: String(coursePage),
+@@ -934,10 +929,11 @@ async function renderUniversityCourses() {
+     const res = await fetch(`/api/universities/${encodeURIComponent(currentUni.id)}/courses/?${params.toString()}`, {
+       credentials: 'same-origin',
+       cache: 'no-store',
+-      signal: courseFetchController.signal
++      signal
+     });
+     if (res.ok) {
+       const payload = await res.json();
++      if (signal.aborted) return;
+       if (payload && payload.ok && Array.isArray(payload.courses)) {
+         currentUni.courses = payload.courses;
+         for (const c of payload.courses) {
+@@ -953,12 +949,19 @@ async function renderUniversityCourses() {
+     if (err && err.name === 'AbortError') return;
+   }
+ 
+-  const fallbackCourses = filteredCourses(currentUni).filter(c => {
++  if (signal.aborted) return;
++  // A previously fetched page may belong to a different search.
++  const snapshot = universityData.find(u => u.id === currentUni.id);
++  const fallbackCourses = filteredCourses(snapshot || {}).filter(c => {
+     if (!q) return true;
+     const ql = q.toLowerCase();
+     return (c.name || '').toLowerCase().includes(ql) || (c.program_code || '').toLowerCase().includes(ql);
+   });
+-  listEl.innerHTML = renderCourseCardsHtml(fallbackCourses);
++  listEl.innerHTML = '<div class="empty">Could not refresh courses. ' +
++    (fallbackCourses.length ? 'Showing saved results. ' : '') +
++    '<button type="button" class="pagination-btn">Try again</button></div>' +
++    (fallbackCourses.length ? renderCourseCardsHtml(fallbackCourses) : '');
++  listEl.querySelector('button').addEventListener('click', renderUniversityCourses);
+   renderCoursePagination(null);
+   bindCourseCardEvents();
+ }
+@@ -1020,7 +1023,7 @@ async function renderCourse() {
+ 
+   const ev = c.eligibility;
+   const annualFeeText = c.tuition_fee
+-    ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.tuition_fee)}${c.tuition_fee_period ? ' (' + escapeHtml(c.tuition_fee_period) + ')' : ' (annual)'}${c.tuition_academic_year ? ' · Academic Year ' + escapeHtml(c.tuition_academic_year) : ''}`
++    ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.tuition_fee)}${c.tuition_fee_period ? ' (' + escapeHtml(c.tuition_fee_period) + ')' : ''}${c.tuition_academic_year ? ' · Academic Year ' + escapeHtml(c.tuition_academic_year) : ''}`
+     : '';
+   const totalFeeText = c.total_program_fee
+     ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.total_program_fee)}`
+@@ -1162,7 +1165,7 @@ async function renderCourse() {
+   ]);
+ 
+   const tuitionSection = courseSectionHtml('2. International Tuition Fee', [
+-    infoBoxHtml('Annual international student tuition fee', annualFeeText),
++    infoBoxHtml('International student tuition fee', annualFeeText),
+     infoBoxHtml('Total program fee (separate)', totalFeeText),
+     infoBoxHtml('Additional mandatory fees', mandatoryFeesText),
+     infoBoxHtml('Official fee source', tuitionLinkHtml)
+diff --git a/templates/base.html b/templates/base.html
+index abc64b5..91fea48 100644
+--- a/templates/base.html
++++ b/templates/base.html
+@@ -42,7 +42,7 @@
+     </main>
+   </div>
+ 
+-  <script src="{% static 'core/js/app.js' %}?v=20261233"></script>
++  <script src="{% static 'core/js/app.js' %}?v=20261233-1"></script>
+   {% block scripts %}{% endblock %}
+ </body>
+ </html>

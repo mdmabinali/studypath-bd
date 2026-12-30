@@ -88,6 +88,50 @@ def _title_case_korean_name(raw):
     return ' '.join(out)
 
 
+def classify_institution_profile(raw_name, country_name='', source_hint='', raw_type=''):
+    """
+    Distinguish recognized universities, university colleges, foreign branch campuses,
+    vocational/non-degree providers, and closed/merged institutions without misclassifying every provider.
+    Returns (is_university_scope: bool, institution_type: str, institution_status: str).
+    """
+    low = f'{raw_name} {raw_type} {source_hint}'.lower()
+    name_low = (raw_name or '').strip().lower()
+
+    if any(tok in low for tok in ('closed', 'defunct', 'ceased operating', 'abolished')):
+        return False, University.INSTITUTION_TYPE_NON_DEGREE, University.INSTITUTION_STATUS_CLOSED
+    if any(tok in low for tok in ('merged into', 'amalgamated into')):
+        return False, University.INSTITUTION_TYPE_RECOGNIZED_HEI, University.INSTITUTION_STATUS_MERGED
+
+    if any(tok in name_low for tok in ('tafe ', 'tafensw', 'polytechnic institute', 'vocational', 'skill centre', 'training centre', 'english language centre', 'esl ')):
+        return False, University.INSTITUTION_TYPE_VOCATIONAL, University.INSTITUTION_STATUS_ACTIVE
+    if any(tok in name_low for tok in ('university college', 'kolej universiti')):
+        return True, University.INSTITUTION_TYPE_UNIVERSITY_COLLEGE, University.INSTITUTION_STATUS_ACTIVE
+
+    branch_markers = (
+        'malaysia campus', 'sarawak', 'branch campus',
+        'monash university malaysia', 'curtin university malaysia', 'swinburne university',
+        'nottingham malaysia', 'heriot-watt university malaysia', 'reading malaysia',
+        'southampton malaysia', 'xiamen university malaysia', 'newcastle university medicine malaysia',
+    )
+    if any(bm in name_low for bm in branch_markers) or 'branch' in (raw_type or '').lower():
+        return True, University.INSTITUTION_TYPE_BRANCH, University.INSTITUTION_STATUS_ACTIVE
+
+    if 'college' in name_low and not any(
+        k in name_low for k in ('university', 'universiti', 'universite', 'université', 'kaist', 'postech', 'unist', 'gist', 'dgist', 'imperial college', "king's college")
+    ):
+        return False, University.INSTITUTION_TYPE_INDEPENDENT_COLLEGE, University.INSTITUTION_STATUS_ACTIVE
+
+    if 'national ' in name_low and ('university' in name_low or country_name == 'South Korea'):
+        return True, University.INSTITUTION_TYPE_NATIONAL, University.INSTITUTION_STATUS_ACTIVE
+    if country_name == 'Malaysia' and ('eakrbyipts' in (source_hint or '').lower() or 'private' in (raw_type or '').lower()):
+        return True, University.INSTITUTION_TYPE_PRIVATE, University.INSTITUTION_STATUS_ACTIVE
+    if 'private' in (raw_type or '').lower():
+        return True, University.INSTITUTION_TYPE_PRIVATE, University.INSTITUTION_STATUS_ACTIVE
+    if any(k in name_low for k in ('university', 'universiti', 'universite', 'université', 'kaist', 'postech', 'unist', 'gist', 'dgist')):
+        return True, University.INSTITUTION_TYPE_PUBLIC, University.INSTITUTION_STATUS_ACTIVE
+    return True, University.INSTITUTION_TYPE_RECOGNIZED_HEI, University.INSTITUTION_STATUS_ACTIVE
+
+
 class OfficialDomainVerificationService:
     """Verifies official institution domains and extracts safe official metadata/logos."""
 
@@ -143,8 +187,19 @@ class OfficialDomainVerificationService:
         if final_url:
             dom = canonical_domain(final_url)
             if dom and university.official_domain != dom:
+                if university.official_domain:
+                    # Preserve prior official domain host as alias before updating canonical domain
+                    old_key = University.build_canonical_key(university.official_domain)
+                    if old_key and old_key != university.canonical_key:
+                        UniversityAlias.objects.get_or_create(
+                            university=university,
+                            normalized_alias=old_key,
+                            defaults={'alias_name': university.official_domain[:255]},
+                        )
+                p_final = urlparse(final_url)
+                university.official_website = f'{p_final.scheme}://{p_final.netloc}'
                 university.official_domain = dom
-                changed.append('official_domain')
+                changed.extend(['official_website', 'official_domain'])
 
         nav_fields = (
             'admission_website',
@@ -162,6 +217,15 @@ class OfficialDomainVerificationService:
             if meta.get(nf) and not getattr(university, nf):
                 setattr(university, nf, meta[nf][:500])
                 changed.append(nf)
+        if meta.get('established_year') and not university.established_year:
+            university.established_year = meta['established_year']
+            changed.append('established_year')
+        if meta.get('admission_contact_email') and not university.admission_contact_email:
+            university.admission_contact_email = meta['admission_contact_email'][:254]
+            changed.append('admission_contact_email')
+        if meta.get('local_name') and not university.local_name:
+            university.local_name = meta['local_name'][:255]
+            changed.append('local_name')
 
         if not university.course_catalogue_url:
             cat_choice = meta.get('postgrad_catalogue_url') or meta.get('undergrad_catalogue_url')
@@ -177,22 +241,30 @@ class OfficialDomainVerificationService:
                 university.course_catalogue_url = cat_choice[:200]
                 changed.append('course_catalogue_url')
 
-        if meta.get('logo_url') and not university.logo_url:
-            university.logo_url = meta['logo_url']
-            university.logo_source_url = meta['logo_url']
-            university.logo_verified_at = timezone.now()
-            cached_path = OfficialDomainVerificationService.cache_logo_locally(
-                university, meta['logo_url']
+        target_logo_url = meta.get('logo_url') or university.logo_url
+        if target_logo_url:
+            if not university.logo_url:
+                university.logo_url = target_logo_url
+                university.logo_source_url = target_logo_url
+                university.logo_verified_at = timezone.now()
+                changed.extend(['logo_url', 'logo_source_url', 'logo_verified_at'])
+            local_ok = bool(
+                university.logo_storage_path
+                and (Path(settings.BASE_DIR) / 'static' / university.logo_storage_path).is_file()
             )
-            if cached_path:
-                university.logo_storage_path = cached_path
-                university.logo_status = University.LOGO_VERIFIED_LOCAL
-                university.logo_error = ''
-                changed.extend(['logo_storage_path', 'logo_status', 'logo_error'])
-            else:
-                university.logo_status = University.LOGO_REMOTE_ONLY
-                changed.append('logo_status')
-            changed.extend(['logo_url', 'logo_source_url', 'logo_verified_at'])
+            if not local_ok:
+                cached_path = OfficialDomainVerificationService.cache_logo_locally(
+                    university, target_logo_url
+                )
+                if cached_path:
+                    university.logo_storage_path = cached_path
+                    university.logo_status = University.LOGO_VERIFIED_LOCAL
+                    university.logo_error = ''
+                    university.logo_verified_at = timezone.now()
+                    changed.extend(['logo_storage_path', 'logo_status', 'logo_error', 'logo_verified_at'])
+                elif university.logo_status != University.LOGO_REMOTE_ONLY:
+                    university.logo_status = University.LOGO_REMOTE_ONLY
+                    changed.append('logo_status')
         elif not university.logo_url and not university.logo_storage_path and university.logo_status != University.LOGO_MISSING:
             university.logo_status = University.LOGO_MISSING
             changed.append('logo_status')
@@ -498,6 +570,14 @@ class UniversityDiscoveryService:
                 if not raw_name:
                     continue
                 name, extracted_aliases = _split_name_and_aliases(raw_name)
+                in_scope, inst_type, inst_status = classify_institution_profile(
+                    name,
+                    country_name=country.name,
+                    source_hint=rec.get('recognition_source_url') or source_url,
+                    raw_type=rec.get('institution_type') or '',
+                )
+                if not in_scope and inst_status == University.INSTITUTION_STATUS_ACTIVE:
+                    continue
                 all_aliases = list(dict.fromkeys([*(rec.get('aliases') or []), *extracted_aliases]))
                 website = (rec.get('official_website') or '').strip()
                 admission_url = (rec.get('admission_website') or '').strip()
@@ -507,12 +587,18 @@ class UniversityDiscoveryService:
                     except ValidationError:
                         website = ''
                 domain = canonical_domain(website)
+                is_active_inst = inst_status == University.INSTITUTION_STATUS_ACTIVE
 
                 existing = self._resolve_existing_university(country, name, domain, all_aliases)
                 if existing is None:
                     uni = University.objects.create(
                         country=country,
                         name=name[:255],
+                        local_name=(rec.get('local_name') or '')[:255],
+                        official_legal_name=(rec.get('official_legal_name') or name)[:255],
+                        official_identifier=(rec.get('official_identifier') or '')[:120],
+                        institution_type=inst_type,
+                        institution_status=inst_status,
                         campus_location=(rec.get('campus_location') or rec.get('city') or '')[:255],
                         city=(rec.get('city') or '')[:120],
                         state_province=(rec.get('state_province') or '')[:120],
@@ -528,7 +614,7 @@ class UniversityDiscoveryService:
                         ),
                         last_verified_date=today,
                         is_demo=False,
-                        is_active=True,
+                        is_active=is_active_inst,
                     )
                     for alias in all_aliases:
                         norm = University.build_canonical_key(alias)
@@ -545,6 +631,20 @@ class UniversityDiscoveryService:
                 if existing.is_demo:
                     existing.is_demo = False
                     changed_fields.append('is_demo')
+                if not existing.institution_type or existing.institution_type == University.INSTITUTION_TYPE_RECOGNIZED_HEI:
+                    if existing.institution_type != inst_type:
+                        existing.institution_type = inst_type
+                        changed_fields.append('institution_type')
+                if inst_status in (University.INSTITUTION_STATUS_CLOSED, University.INSTITUTION_STATUS_MERGED):
+                    existing.institution_status = inst_status
+                    existing.is_active = False
+                    changed_fields.extend(['institution_status', 'is_active'])
+                if rec.get('local_name') and not existing.local_name:
+                    existing.local_name = rec['local_name'][:255]
+                    changed_fields.append('local_name')
+                if rec.get('official_identifier') and not existing.official_identifier:
+                    existing.official_identifier = rec['official_identifier'][:120]
+                    changed_fields.append('official_identifier')
                 if website and not existing.official_website:
                     existing.official_website = website
                     existing.official_domain = domain
@@ -877,6 +977,51 @@ class UniversityDiscoveryService:
         job.finished_at = timezone.now()
         job.save()
         return job
+
+    def discover_country_full_automated(self, country, resolve_domains_limit=80, verify_domains_limit=25):
+        """
+        End-to-end zero-manual-entry country pipeline:
+        1. Discover institutions from official national registries
+        2. Resolve missing official websites & ROR metadata automatically
+        3. Verify official domains, navigation maps, campuses, and local logos
+        """
+        job = self.discover_country(country)
+        website_res = {'updated_websites': 0, 'imported_directory_courses': 0}
+        if resolve_domains_limit > 0:
+            website_res = self.enrich_country_websites_and_directories(
+                country, limit=resolve_domains_limit
+            )
+        verified_ok = 0
+        logos_cached = 0
+        if verify_domains_limit > 0:
+            from django.db.models import Q
+            pending = (
+                University.objects.filter(country=country, is_active=True)
+                .exclude(official_website='')
+                .filter(
+                    Q(last_verified_date__isnull=True)
+                    | Q(logo_status__in=('', University.LOGO_MISSING, University.LOGO_REMOTE_ONLY))
+                )
+                .order_by('last_verified_date', 'name')[:verify_domains_limit]
+            )
+            for uni in pending:
+                v_res = OfficialDomainVerificationService.verify_university_website(uni, fetcher=self.fetcher)
+                if v_res.get('verified'):
+                    verified_ok += 1
+                    if 'logo_storage_path' in (v_res.get('updated_fields') or []):
+                        logos_cached += 1
+        cov = reconcile_country_university_coverage(country)
+        return {
+            'country': country.name,
+            'discovery_job_status': job.status,
+            'created': job.created_count,
+            'updated': job.updated_count,
+            'websites_resolved': website_res.get('updated_websites', 0),
+            'directory_courses': website_res.get('imported_directory_courses', 0),
+            'domains_verified': verified_ok,
+            'logos_cached': logos_cached,
+            'discovered_total': cov.discovered_university_count,
+        }
 
     def enrich_country_websites_and_directories(self, country, limit=50):
         """

@@ -4631,6 +4631,283 @@ class Phase3DataCollectionAndAdminDashboardTests(TestCase):
             self.assertEqual(c2.get(url, {'q': '__qa_sim_503'}).status_code, 200)
 
 
+class Phase4AutonomousPipelineTests(TestCase):
+    """Comprehensive Phase 4 verification across autonomous discovery, verification, queues, and matching."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+
+        User = get_user_model()
+        self.au, _ = Country.objects.get_or_create(name='Australia', slug='australia', defaults={'display_order': 1})
+        self.kr, _ = Country.objects.get_or_create(name='South Korea', slug='south-korea', defaults={'display_order': 6})
+        self.uk, _ = Country.objects.get_or_create(name='United Kingdom', slug='united-kingdom', defaults={'display_order': 2})
+        self.staff_user = User.objects.create_user(username='p4_admin', password='Password123!', is_staff=True, is_superuser=True)
+        self.student = StudentProfile.objects.create(
+            first_name='Tariq',
+            last_name='Ahmed',
+            mobile='+8801700001122',
+            email='tariq.p4@example.com',
+            ssc_gpa=Decimal('5.00'),
+            ssc_passing_year=2020,
+            hsc_gpa=Decimal('4.90'),
+            hsc_passing_year=2022,
+            ielts_overall=Decimal('6.5'),
+        )
+
+    def test_01_institution_classification_excludes_non_degree_vocational_and_stores_branch(self):
+        from core.services.university_discovery import UniversityDiscoveryService, classify_institution_profile
+
+        ok1, t1, s1 = classify_institution_profile('University of Queensland', 'Australia')
+        self.assertTrue(ok1)
+        self.assertEqual(t1, University.INSTITUTION_TYPE_PUBLIC)
+        self.assertEqual(s1, University.INSTITUTION_STATUS_ACTIVE)
+
+        ok2, t2, _ = classify_institution_profile('TAFE Queensland Vocational Skills Centre', 'Australia')
+        self.assertFalse(ok2)
+        self.assertEqual(t2, University.INSTITUTION_TYPE_VOCATIONAL)
+
+        ok3, t3, _ = classify_institution_profile('Monash University Malaysia Campus', 'Malaysia')
+        self.assertTrue(ok3)
+        self.assertEqual(t3, University.INSTITUTION_TYPE_BRANCH)
+
+        svc = UniversityDiscoveryService(fetcher=lambda u: FetchResult(url=u, status=404))
+        created, _, _ = svc._upsert_discovered_records(
+            self.au,
+            'TEQSA National Register',
+            'https://www.teqsa.gov.au/',
+            [
+                {'name': 'National Tech University', 'official_website': 'https://ntu.edu.au'},
+                {'name': 'Random Vocational Skills TAFE College', 'official_website': 'https://tafe.edu.au'},
+            ],
+        )
+        self.assertEqual(created, 1)
+        self.assertTrue(University.objects.filter(name='National Tech University').exists())
+        self.assertFalse(University.objects.filter(name='Random Vocational Skills TAFE College').exists())
+
+    def test_02_domain_change_detection_and_sitemap_in_robots(self):
+        from core.course_discovery import _seed_urls_from_sitemap
+        from core.services.university_discovery import OfficialDomainVerificationService
+
+        uni = University.objects.create(
+            country=self.au,
+            name='Legacy Tech University',
+            official_website='https://old-tech.edu.au',
+            official_domain='old-tech.edu.au',
+        )
+
+        def mock_fetcher(url):
+            if url.endswith('/robots.txt'):
+                return FetchResult(url=url, status=200, body='User-agent: *\nAllow: /\nSitemap: https://new-tech.edu.au/custom-courses-sitemap.xml\n')
+            if 'custom-courses-sitemap.xml' in url:
+                return FetchResult(url=url, status=200, body='<urlset><url><loc>https://new-tech.edu.au/courses/bachelor-of-data-science</loc></url></urlset>')
+            return FetchResult(
+                url='https://new-tech.edu.au/',
+                status=200,
+                body='<html><head></head><body><h1>Legacy Tech University</h1><a href="/international">International</a></body></html>',
+            )
+
+        res = OfficialDomainVerificationService.verify_university_website(uni, fetcher=mock_fetcher)
+        self.assertTrue(res['verified'])
+        uni.refresh_from_db()
+        self.assertEqual(uni.official_domain, 'new-tech.edu.au')
+        self.assertTrue(UniversityAlias.objects.filter(university=uni, alias_name='old-tech.edu.au').exists())
+
+        sm_urls = _seed_urls_from_sitemap('https://new-tech.edu.au/', mock_fetcher, None, limit=10)
+        self.assertIn('https://new-tech.edu.au/courses/bachelor-of-data-science', sm_urls)
+
+    def test_03_pypdf_page_marker_provenance_and_conflict_guard(self):
+        from core.course_discovery import validate_and_classify_course_data
+        from core.services.ai_extractor import extract_text_from_pdf_bytes
+        from pypdf import PdfWriter
+
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        import io
+        buf = io.BytesIO()
+        writer.write(buf)
+        # Blank valid PDF executes pypdf path without crashing
+        self.assertEqual(extract_text_from_pdf_bytes(buf.getvalue()), '')
+
+        uni = University.objects.create(country=self.uk, name='Oxfordshire Tech Uni', official_website='https://oxtech.ac.uk')
+        bad_currency = {
+            'name': 'Bachelor of Robotics',
+            'degree_level': Course.DEGREE_BACHELORS,
+            'currency': 'MYR',
+            'tuition_fee': Decimal('25000.00'),
+            'official_source_url': 'https://oxtech.ac.uk/courses/robotics',
+        }
+        status_bad, conflicts, _ = validate_and_classify_course_data(uni, bad_currency)
+        self.assertEqual(status_bad, Course.VERIF_CONFLICTING)
+        self.assertTrue(conflicts)
+
+        good_uk = {
+            'name': 'Bachelor of Robotics',
+            'degree_level': Course.DEGREE_BACHELORS,
+            'currency': 'GBP',
+            'tuition_fee': Decimal('25000.00'),
+            'tuition_fee_period': 'per year',
+            'min_ielts_overall': Decimal('6.5'),
+            'official_source_url': 'https://oxtech.ac.uk/courses/robotics',
+        }
+        status_ok, conflicts_ok, _ = validate_and_classify_course_data(uni, good_uk)
+        self.assertEqual(status_ok, Course.VERIF_VERIFIED)
+        self.assertEqual(conflicts_ok, [])
+
+    def test_04_country_policy_precedence_and_evidence_auto_publish(self):
+        from core.course_discovery import resolve_field_policy, run_university_discovery_sync
+        from core.models import POLICY_AUTO_UPDATE, POLICY_LOCKED
+
+        self.kr.sync_update_policy = POLICY_LOCKED
+        self.kr.save(update_fields=['sync_update_policy'])
+        uni = University.objects.create(
+            country=self.kr,
+            name='Seoul Robotics Univ',
+            official_website='https://sru.ac.kr',
+            course_catalogue_url='https://sru.ac.kr/en/programs',
+        )
+        course = Course.objects.create(
+            university=uni,
+            name='Bachelor of AI Engineering',
+            degree_level=Course.DEGREE_BACHELORS,
+            tuition_fee=Decimal('4500000.00'),
+            currency='KRW',
+            tuition_fee_period='per semester',
+            official_source_url='https://sru.ac.kr/en/programs/ai',
+            is_approved=True,
+            is_demo=False,
+        )
+        pol, reason = resolve_field_policy(course, 'tuition_fee')
+        self.assertEqual(pol, POLICY_LOCKED)
+        self.assertIn('Country-level', reason)
+
+        # Reset country policy and test evidence-based staging auto-publish + HTTP 304
+        self.kr.sync_update_policy = POLICY_AUTO_UPDATE
+        self.kr.save(update_fields=['sync_update_policy'])
+
+        def mock_kr(url):
+            if 'robots.txt' in url:
+                return FetchResult(url=url, status=200, body='User-agent: *\nAllow: /\n')
+            if url == 'https://sru.ac.kr/en/programs':
+                return FetchResult(
+                    url=url,
+                    status=200,
+                    body='<html><body><a href="/en/programs/cyber">Bachelor of Cyber Security</a></body></html>',
+                )
+            if url == 'https://sru.ac.kr/en/programs/cyber':
+                return FetchResult(
+                    url=url,
+                    status=200,
+                    body='<html><body><h1>Bachelor of Cyber Security</h1><p>Tuition fee 5,200,000 KRW per semester</p><p>Minimum GPA of 4.00 out of 5.00</p><p>TOPIK Level 4</p><p>IELTS 6.0</p></body></html>',
+                )
+            if url == 'https://sru.ac.kr/en/programs/ai':
+                return FetchResult(url=url, status=304)
+            if 'Computer_Science_Major.do' in url:
+                return FetchResult(url=url, status=200, body='<html><body><h1>Computer Science (Undergraduate Major)</h1><p>Tuition fee 4,800,000 KRW per semester</p><p>TOPIK Level 3</p></body></html>')
+            if 'Business_Administration_Major.do' in url:
+                return FetchResult(url=url, status=200, body='<html><body><h1>Business Administration (Undergraduate Major)</h1><p>Tuition fee 4,600,000 KRW per semester</p></body></html>')
+            return FetchResult(url=url, status=404)
+
+        run = run_university_discovery_sync(uni, fetcher=mock_kr, max_pages=6, request_delay=0.0, auto_publish=True)
+        self.assertEqual(run.status, SourceSyncRun.STATUS_SUCCESS)
+        new_c = Course.objects.filter(university=uni, name='Bachelor of Cyber Security').first()
+        self.assertIsNotNone(new_c)
+        self.assertTrue(new_c.is_approved)
+        self.assertTrue(new_c.is_verified)
+        self.assertIn('TOPIK Level 4', new_c.topik_requirement or new_c.additional_requirements)
+
+        ev = evaluate_course_eligibility(self.student, new_c)
+        self.assertIn(ev['overall_status'], (EligibilityResult.STATUS_ELIGIBLE, EligibilityResult.STATUS_POTENTIALLY_ELIGIBLE))
+        self.assertTrue(any('TOPIK' in r for r in ev['reasons']))
+
+    def test_05_queue_pause_resume_stop_and_admin_dashboard_controls(self):
+        from core.services.automation_pipeline import GlobalAutomationPipeline, MissingDataRecoveryService
+
+        uni = University.objects.create(country=self.au, name='Pause Test Uni', official_website='https://pausetest.edu.au')
+        added = MissingDataRecoveryService.enqueue_incomplete_targets(country=self.au)
+        self.assertGreaterEqual(added, 1)
+
+        GlobalAutomationPipeline.set_control_state(SyncSettings.CONTROL_PAUSED, 'Test Pause')
+        paused_res = GlobalAutomationPipeline.process_queue_batch(max_tasks=5, country=self.au)
+        self.assertTrue(paused_res['stopped_early'])
+        self.assertEqual(paused_res['processed'], 0)
+
+        GlobalAutomationPipeline.set_control_state(SyncSettings.CONTROL_IDLE, 'Ready')
+        dash_url = reverse('admin:core_course_data_quality')
+        client = Client()
+        client.force_login(self.staff_user)
+        self.assertEqual(client.post(dash_url, {'action_type': 'pause_sync'}).status_code, 302)
+        self.assertEqual(SyncSettings.get_solo().sync_control_state, SyncSettings.CONTROL_PAUSED)
+        self.assertEqual(client.post(dash_url, {'action_type': 'stop_sync'}).status_code, 302)
+        self.assertEqual(SyncSettings.get_solo().sync_control_state, SyncSettings.CONTROL_STOPPED)
+        res_get = client.get(dash_url)
+        self.assertEqual(res_get.status_code, 200)
+        self.assertContains(res_get, 'Drafts vs Unapproved')
+        self.assertContains(res_get, 'Queue Progress')
+
+    def test_06_uk_heading_tuition_kr_oia_dir_and_bd_metric_reconciliation(self):
+        from core.course_discovery import run_university_discovery_sync
+        from core.services.ai_extractor import AiAssistedExtractor
+        from core.source_adapters import generate_full_database_quality_audit
+
+        # 1. Verify heading-based International tuition extraction ("International\n£23,200")
+        uk_txt = (
+            'Fees & funding\nAll fees shown are annual.\nScotland\n2026/27: £9,790\n'
+            'International\n£23,200\nAdditional costs apply.'
+        )
+        parsed = AiAssistedExtractor.extract_structured_fields(uk_txt, 'https://www.strath.ac.uk/courses/accounting/')
+        self.assertIsNotNone(parsed['tuition'])
+        self.assertEqual(parsed['tuition']['currency'], 'GBP')
+        self.assertEqual(parsed['tuition']['raw_amount'], Decimal('23200.00'))
+        self.assertEqual(parsed['tuition']['fee_unit'], 'per year')
+
+        # 2. Verify South Korea oia. subdomain fallback & Undergraduate_Academic_Departments extraction
+        kr_uni = University.objects.create(country=self.kr, name='Hallym Global Univ', official_website='https://www.hallym.ac.kr/')
+
+        def mock_oia(url):
+            if 'robots.txt' in url:
+                return FetchResult(url=url, status=200, body='User-agent: *\nAllow: /\n')
+            if url == 'https://www.hallym.ac.kr/':
+                return FetchResult(url=url, status=200, body='<html><body><script>tiny()</script></body></html>')
+            if url == 'https://oia.hallym.ac.kr/':
+                return FetchResult(
+                    url=url,
+                    status=200,
+                    body='<html><body><nav><a href="/eng/academics/Undergraduate_Academic_Departments.do">Academic Departments</a></nav></body></html>',
+                )
+            if 'Undergraduate_Academic_Departments.do' in url:
+                return FetchResult(
+                    url=url,
+                    status=200,
+                    body=(
+                        '<html><body><h1>Undergraduate Academic Departments</h1>'
+                        '<a href="/eng/academics/Computer_Science_Major.do">Computer Science</a>'
+                        '<a href="/eng/academics/Business_Administration_Major.do">Business Administration</a>'
+                        '<a href="/eng/academics/Overview.do">Overview</a>'
+                        '</body></html>'
+                    ),
+                )
+            if 'Computer_Science_Major.do' in url:
+                return FetchResult(url=url, status=200, body='<html><body><h1>Computer Science (Undergraduate Major)</h1><p>Tuition fee 4,800,000 KRW per semester</p><p>TOPIK Level 3</p></body></html>')
+            if 'Business_Administration_Major.do' in url:
+                return FetchResult(url=url, status=200, body='<html><body><h1>Business Administration (Undergraduate Major)</h1><p>Tuition fee 4,600,000 KRW per semester</p></body></html>')
+            return FetchResult(url=url, status=404)
+
+        run = run_university_discovery_sync(kr_uni, fetcher=mock_oia, max_pages=4, request_delay=0.0, auto_publish=True)
+        self.assertIn(run.status, (SourceSyncRun.STATUS_SUCCESS, SourceSyncRun.STATUS_PARTIAL))
+        self.assertTrue(Course.objects.filter(university=kr_uni, name__icontains='Computer Science', degree_level=Course.DEGREE_BACHELORS).exists())
+        self.assertFalse(Course.objects.filter(university=kr_uni, name__icontains='Overview').exists())
+
+        # 3. Verify bd_rules_covered + missing_bangladesh_requirements == total_active_courses for every country
+        audit = generate_full_database_quality_audit()
+        for row in audit:
+            self.assertEqual(
+                row['bd_rules_covered'] + row['missing_bangladesh_requirements'],
+                row['total_active_courses'],
+            )
+
+
+
+
 
 
 

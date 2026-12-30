@@ -251,6 +251,13 @@ NOISY_CATALOGUE_SUBSTRINGS = (
     '/blog/',
     '/press/',
     '/staff/',
+    '/unilife/',
+    '/campuslife/',
+    '/aid/',
+    'saveprogram',
+    'overseas-dispatch',
+    'open-days',
+    'visit-us/',
 )
 
 SKIP_URL_SUBSTRINGS = (
@@ -307,6 +314,10 @@ CATALOGUE_LINK_KEYWORDS = (
     'study-areas',
     'academics/undergraduate',
     'academics/graduate',
+    'academic_departments',
+    'degreeundergraduate',
+    'degreegraduate',
+    '/academics/',
 )
 
 FACTUAL_COMPARE_FIELDS = (
@@ -476,6 +487,7 @@ def _find_headless_browser_bin():
 def render_js_dom_with_chrome(url, timeout_sec=14, allowed_domain_url=None):
     """
     Bounded headless browser DOM dump for static-shell JS course finders (HTTP 200 non-CAPTCHA only).
+    Tries Playwright (with local Chrome/Edge binary) when installed, then Chrome/Edge --dump-dom.
     Never used to bypass CAPTCHAs, Turnstile, logins, or 403/429 blocks.
     """
     browser_bin = _find_headless_browser_bin()
@@ -489,6 +501,27 @@ def render_js_dom_with_chrome(url, timeout_sec=14, allowed_domain_url=None):
         )
     except ValidationError:
         return ''
+
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(
+                executable_path=browser_bin,
+                headless=True,
+                args=['--no-sandbox', '--disable-gpu', '--disable-extensions'],
+            )
+            try:
+                page = browser.new_page(user_agent=DEFAULT_USER_AGENT)
+                page.goto(validated, wait_until='domcontentloaded', timeout=timeout_sec * 1000)
+                page.wait_for_timeout(1800)
+                html_out = page.content() or ''
+                if len(html_out) > 200:
+                    return html_out
+            finally:
+                browser.close()
+    except Exception:
+        pass
 
     cmd = [
         browser_bin,
@@ -516,8 +549,15 @@ def render_js_dom_with_chrome(url, timeout_sec=14, allowed_domain_url=None):
     return ''
 
 
-def default_http_fetcher(url, timeout=8, allowed_domain_url=None, _tried_www_fallback=False):
-    """Fetch a single public HTTPS page politely with strict SSRF and redirect validation."""
+def default_http_fetcher(
+    url,
+    timeout=12,
+    allowed_domain_url=None,
+    _tried_www_fallback=False,
+    etag='',
+    last_modified='',
+):
+    """Fetch a single public HTTPS page politely with strict SSRF, conditional HTTP 304, and redirect validation."""
     current_url = (url or '').strip()
     opener = build_opener(_SafeNoRedirectHandler(), HTTPCookieProcessor())
     seen_hops = set()
@@ -542,19 +582,21 @@ def default_http_fetcher(url, timeout=8, allowed_domain_url=None, _tried_www_fal
             return FetchResult(url=fetch_url, status=301, error='Redirect loop detected')
         seen_hops.add(fetch_url)
 
-        req = Request(
-            fetch_url,
-            headers={
-                'User-Agent': DEFAULT_USER_AGENT,
-                'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
-            },
-        )
+        req_headers = {
+            'User-Agent': DEFAULT_USER_AGENT,
+            'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+        }
+        if etag and _hop == 0:
+            req_headers['If-None-Match'] = etag
+        if last_modified and _hop == 0:
+            req_headers['If-Modified-Since'] = last_modified
+        req = Request(fetch_url, headers=req_headers)
         try:
             with opener.open(req, timeout=timeout) as resp:
                 content_type = resp.headers.get('Content-Type', '')
-                etag = resp.headers.get('ETag', '') or ''
-                last_mod = resp.headers.get('Last-Modified', '') or ''
-                raw = resp.read(2 * 1024 * 1024)
+                resp_etag = resp.headers.get('ETag', '') or ''
+                resp_last_mod = resp.headers.get('Last-Modified', '') or ''
+                raw = resp.read(5 * 1024 * 1024 if ('application/pdf' in content_type.lower() or fetch_url.lower().endswith('.pdf')) else 2 * 1024 * 1024)
                 if 'application/pdf' in content_type.lower() or fetch_url.lower().endswith('.pdf'):
                     text = extract_text_from_pdf_bytes(raw)
                 else:
@@ -592,11 +634,18 @@ def default_http_fetcher(url, timeout=8, allowed_domain_url=None, _tried_www_fal
                     status=getattr(resp, 'status', 200),
                     body=text,
                     content_type=content_type,
-                    etag=etag[:160],
-                    last_modified=last_mod[:120],
+                    etag=resp_etag[:160],
+                    last_modified=resp_last_mod[:120],
                     raw_bytes=raw if 'pdf' in content_type.lower() else b'',
                 )
         except HTTPError as exc:
+            if exc.code == 304:
+                return FetchResult(
+                    url=fetch_url,
+                    status=304,
+                    etag=etag[:160],
+                    last_modified=last_modified[:120],
+                )
             if exc.code in (301, 302, 303, 307, 308):
                 location = exc.headers.get('Location', '') if exc.headers else ''
                 if not location:
@@ -991,12 +1040,24 @@ def _extract_courses_from_listing_page(html_body, page_url, university_url='', l
                     det_url = cand_u
         _add_candidate(final_name, deg_level, det_url, campus=campus_txt)
 
-    # Pass 2: Extract degree anchors across directory / A-Z listing pages
+    # Pass 2: Extract degree anchors across directory / A-Z listing pages (including long Strathclyde/UK course cards)
+    page_low = (page_url or '').lower()
+    is_kr_dept_dir = (
+        '.ac.kr' in page_low
+        and any(k in page_low for k in ('/academics/', 'academic_departments', 'degreeundergraduate', 'degreegraduate', 'major.do', 'undergraduate', 'graduate'))
+    )
+    kr_dir_level = None
+    if is_kr_dept_dir:
+        if 'graduate' in page_low and 'undergraduate' not in page_low:
+            kr_dir_level = Course.DEGREE_MASTERS
+        elif 'undergraduate' in page_low:
+            kr_dir_level = Course.DEGREE_BACHELORS
+
     for link in parser.links:
         if len(candidates) >= limit:
             break
         raw_text = re.sub(r'\s+', ' ', link.get('text') or '').strip()
-        if len(raw_text) < 8 or len(raw_text) > 150:
+        if len(raw_text) < 6 or len(raw_text) > 260:
             continue
         href = link.get('href') or ''
         abs_url = _normalize_url(urljoin(page_url, href))
@@ -1005,13 +1066,34 @@ def _extract_courses_from_listing_page(html_body, page_url, university_url='', l
         if university_url and not _same_domain(abs_url, university_url):
             continue
         low_url = abs_url.lower()
-        if any(skip in low_url for skip in SKIP_URL_SUBSTRINGS):
+        if any(skip in low_url for skip in SKIP_URL_SUBSTRINGS) or _is_noisy_catalogue_url(low_url):
             continue
 
-        deg_level, _reason = classify_degree_level(raw_text, abs_url)
+        # Trim trailing UK/AU directory card badges (e.g. "Accounting (BA Hons) Undergraduate UCAS code: N400 Full-time ...")
+        clean_anchor = re.split(
+            r'\s+(?:Undergraduate|Postgraduate\s+Taught|UCAS\s+code\s*:|Full[- ]time\s*\||Part[- ]time\s*\||Learn\s+more)',
+            raw_text,
+            maxsplit=1,
+            flags=re.I,
+        )[0].strip(' -|:•')
+        cand_title = clean_anchor or raw_text
+
+        deg_level, _reason = classify_degree_level(cand_title, abs_url)
+        if not deg_level and is_kr_dept_dir and kr_dir_level and len(cand_title) <= 95:
+            is_valid_kr, _ = validate_academic_program(cand_title, source_url=abs_url)
+            bad_kr_nav = (
+                'overview', 'academic', 'message from', 'research news', 'history', 'about',
+                'faculty', 'admission', 'scholarship', 'tuition', 'exchange', 'visiting',
+                'korean language', 'curriculum', 'calendar', 'notice', 'download', 'sitemap',
+            )
+            if is_valid_kr and not any(b in cand_title.lower() for b in bad_kr_nav):
+                if any(k in low_url for k in ('major.do', '/academics/', 'department', 'school_of', 'degree')) and not low_url.endswith(('overview.do', 'index.do')):
+                    deg_level = kr_dir_level
+                    suffix = " (Undergraduate Major)" if kr_dir_level == Course.DEGREE_BACHELORS else " (Graduate Major)"
+                    cand_title = f'{cand_title}{suffix}'
         if not deg_level:
             continue
-        _add_candidate(raw_text, deg_level, abs_url)
+        _add_candidate(cand_title, deg_level, abs_url)
 
     return candidates
 
@@ -1414,15 +1496,29 @@ def extract_course_from_html(html, source_url):
         _normalize_url(source_url),
         degree_level=degree_level,
     )
-    if tuition_fee is None and structured.get('tuition') and structured['tuition'].get('annual_fee'):
+    if tuition_fee is None and structured.get('tuition'):
         t_obj = structured['tuition']
-        tuition_fee = t_obj['annual_fee']
-        currency = t_obj['currency'] or currency
-        tuition_academic_year = t_obj['academic_year'] or tuition_academic_year
-        tuition_fee_period = t_obj['fee_unit'] or tuition_fee_period
-        confidence['tuition_fee'] = Decimal('0.88')
-        if currency:
-            confidence['currency'] = Decimal('0.88')
+        raw_amt = t_obj.get('annual_fee') or t_obj.get('raw_amount')
+        if raw_amt is not None and t_obj.get('fee_type') in ('annual', 'per_semester'):
+            tuition_fee = raw_amt
+            currency = t_obj['currency'] or currency
+            tuition_academic_year = t_obj['academic_year'] or tuition_academic_year
+            tuition_fee_period = t_obj['fee_unit'] or tuition_fee_period
+            confidence['tuition_fee'] = Decimal('0.88')
+            if currency:
+                confidence['currency'] = Decimal('0.88')
+            if tuition_fee_period:
+                confidence['tuition_fee_period'] = Decimal('0.86')
+    per_credit_fee = ''
+    if structured.get('tuition') and structured['tuition'].get('fee_type') == 'per_credit':
+        t_obj = structured['tuition']
+        if t_obj.get('raw_amount'):
+            per_credit_fee = f"{t_obj.get('currency', '')} {t_obj['raw_amount']} per credit".strip()[:120]
+    credit_requirements = (structured.get('credit_requirements') or '')[:120]
+    toefl_requirement = (structured.get('toefl_requirement') or '')[:80]
+    duolingo_requirement = (structured.get('duolingo_requirement') or '')[:80]
+    topik_requirement = (structured.get('topik_requirement') or '')[:80]
+    application_fee = (structured.get('application_fee') or '')[:120]
     if min_ielts_overall is None:
         for eng in structured.get('english') or []:
             if eng['test_type'] == 'IELTS' and eng.get('minimum_overall_score') is not None:
@@ -1464,6 +1560,12 @@ def extract_course_from_html(html, source_url):
         'tuition_academic_year': tuition_academic_year[:32],
         'tuition_fee_period': tuition_fee_period[:40],
         'total_program_fee': None,
+        'per_credit_fee': per_credit_fee,
+        'application_fee': application_fee,
+        'credit_requirements': credit_requirements,
+        'toefl_requirement': toefl_requirement,
+        'duolingo_requirement': duolingo_requirement,
+        'topik_requirement': topik_requirement,
         'additional_mandatory_fees': '',
         'duration': duration[:100],
         'campus': campus[:255],
@@ -1498,7 +1600,7 @@ def extract_course_from_html(html, source_url):
 def resolve_field_policy(course, field_name, sync_settings=None):
     """
     Resolve effective update policy with strict precedence:
-    course+field > course default > university+field > university default > global+field > global default.
+    course+field > course default > university+field > university default > country default > global+field > global default.
     """
     if sync_settings is None:
         sync_settings = SyncSettings.get_solo()
@@ -1523,6 +1625,9 @@ def resolve_field_policy(course, field_name, sync_settings=None):
 
     if course.university.sync_update_policy:
         return course.university.sync_update_policy, 'University-level default policy'
+
+    if getattr(course.university, 'country_id', None) and getattr(course.university.country, 'sync_update_policy', ''):
+        return course.university.country.sync_update_policy, 'Country-level default policy'
 
     global_field_rule = FieldSyncPolicy.objects.filter(
         university__isnull=True,
@@ -1572,10 +1677,19 @@ def _classify_link_priority(url, link_dict):
 
 
 def _seed_urls_from_sitemap(seed_url, fetcher, robot_parser, limit=30):
-    """Extract course/program candidate URLs from an official XML sitemap or sitemap index."""
+    """Extract course/program candidate URLs from robots.txt Sitemap directives and XML sitemaps."""
     parsed = urlparse(seed_url)
     base_origin = f'{parsed.scheme}://{parsed.netloc}'
-    sitemap_candidates = [f'{base_origin}/sitemap.xml', f'{base_origin}/sitemap_index.xml']
+    sitemap_candidates = []
+    robots_res = fetcher(f'{base_origin}/robots.txt')
+    if robots_res and robots_res.status == 200 and robots_res.body:
+        for sm_line in re.findall(r'^Sitemap:\s*(https?://\S+)', robots_res.body, re.I | re.M):
+            sm_clean = sm_line.strip()
+            if _same_domain(sm_clean, seed_url) and sm_clean not in sitemap_candidates:
+                sitemap_candidates.append(sm_clean)
+    for fallback_sm in (f'{base_origin}/sitemap.xml', f'{base_origin}/sitemap_index.xml'):
+        if fallback_sm not in sitemap_candidates:
+            sitemap_candidates.append(fallback_sm)
     out = []
     seen = set()
 
@@ -1653,6 +1767,20 @@ def discover_catalogue_url(university, fetcher, robot_parser):
 
     res = fetcher(site_url)
     blocked = _is_blocked_or_captcha(res)
+    is_kr = (getattr(getattr(university, 'country', None), 'name', '') == 'South Korea') or site_url.endswith('.kr') or '.ac.kr/' in site_url
+    if (blocked or res.status != 200 or not res.body) and is_kr:
+        # Try permitted English/International official subdomains on the same registrable domain
+        reg_dom = registrable_domain(site_url)
+        for prefix in ('oia', 'en', 'eng', 'admission', 'admissions', 'international'):
+            alt_u = f'https://{prefix}.{reg_dom}/'
+            if robot_parser and not robot_parser.can_fetch(DEFAULT_USER_AGENT, alt_u):
+                continue
+            alt_res = fetcher(alt_u)
+            if alt_res.status == 200 and alt_res.body and not _is_blocked_or_captcha(alt_res):
+                res = alt_res
+                blocked = ''
+                site_url = _normalize_url(alt_res.url or alt_u)
+                break
     if blocked:
         return '', f'Blocked while checking official website: {blocked}'
     if res.status != 200 or not res.body:
@@ -1661,6 +1789,32 @@ def discover_catalogue_url(university, fetcher, robot_parser):
     parser = _SimplePageParser()
     parser.feed(res.body)
     parser.close()
+
+    # If Korean homepage is a tiny JS shell or has very few English academic links, also inspect on-domain English/OIA portal
+    if is_kr and (len(res.body) < 8000 or not any(
+        k in ' '.join((lk.get('text') or '') for lk in parser.links).lower()
+        for k in ('admission', 'undergraduate', 'graduate', 'academics', 'tuition', 'program')
+    )):
+        reg_dom = registrable_domain(site_url)
+        for sub_cand in (
+            f'https://oia.{reg_dom}/',
+            f'https://en.{reg_dom}/',
+            f'https://eng.{reg_dom}/',
+            f"{site_url.rstrip('/')}/en/",
+            f"{site_url.rstrip('/')}/eng/",
+        ):
+            sub_res = fetcher(sub_cand)
+            if sub_res.status == 200 and '<a ' in (sub_res.body or '').lower() and not _is_blocked_or_captcha(sub_res):
+                sub_p = _SimplePageParser()
+                try:
+                    sub_p.feed(sub_res.body)
+                    sub_p.close()
+                    parser.links.extend(sub_p.links)
+                    res = sub_res
+                    site_url = _normalize_url(sub_res.url or sub_cand)
+                    break
+                except Exception:
+                    pass
 
     best_score = -1
     best_url = ''
@@ -1736,6 +1890,8 @@ def _enrich_university_linked_policies(university, fetcher, robot_parser, visite
         ('bangladesh', getattr(university, 'bangladesh_requirements_url', '')),
         ('tuition', getattr(university, 'tuition_page_url', '')),
         ('scholarship', getattr(university, 'scholarship_page_url', '')),
+        ('admission', getattr(university, 'admission_website', '')),
+        ('international', getattr(university, 'international_page_url', '')),
     ]
     now = timezone.now()
     for kind, raw_url in candidates:
@@ -1762,13 +1918,17 @@ def _enrich_university_linked_policies(university, fetcher, robot_parser, visite
             except Exception:
                 continue
             text_lines = parser.text_chunks
-            text = re.sub(r'\s+', ' ', ' '.join(parser.text_chunks)).strip()
+            text = '\n'.join(_clean_lines(parser.text_chunks))
             for lk in parser.links:
                 href = (lk.get('href') or '').strip()
                 if '.pdf' in href.lower():
                     pdf_u = _normalize_url(urljoin(res.url or norm, href))
                     if pdf_u and pdf_u not in visited and _same_domain(pdf_u, norm):
-                        if any(k in (pdf_u + ' ' + (lk.get('text') or '')).lower() for k in ('tuition', 'fee', 'bangladesh', 'entry', 'requirement', 'ielts', 'handbook', 'prospectus')):
+                        if any(k in (pdf_u + ' ' + (lk.get('text') or '')).lower() for k in (
+                            'tuition', 'fee', 'bangladesh', 'entry', 'requirement', 'ielts',
+                            'handbook', 'prospectus', 'admission', 'guide', 'guideline', '_attach',
+                            'english', 'international', '모집요강', '입학',
+                        )):
                             pdf_links.append((kind, pdf_u))
 
         for extra_kind, extra_pdf in pdf_links[:2]:
@@ -1776,12 +1936,12 @@ def _enrich_university_linked_policies(university, fetcher, robot_parser, visite
                 visited.add(extra_pdf)
                 pdf_res = fetch_with_retry(fetcher, extra_pdf, max_retries=1, backoff_seconds=0.0)
                 if pdf_res.status == 200 and pdf_res.body:
-                    text = f"{text}\n{re.sub(r'\\s+', ' ', pdf_res.body).strip()}".strip()
+                    text = f"{text}\n{pdf_res.body.strip()}".strip()
 
         if not text:
             continue
-        structured = AiAssistedExtractor.extract_structured_fields(text[:16000], norm)
-        if kind in ('english', 'bangladesh'):
+        structured = AiAssistedExtractor.extract_structured_fields(text[:24000], norm)
+        if kind in ('english', 'bangladesh', 'admission', 'international'):
             for eng in structured.get('english') or []:
                 if eng.get('minimum_overall_score') is not None:
                     EnglishRequirement.objects.update_or_create(
@@ -1846,7 +2006,7 @@ def _enrich_university_linked_policies(university, fetcher, robot_parser, visite
                             'last_verified_at': now,
                         },
                     )
-        elif kind == 'tuition' and structured.get('tuition') and structured['tuition'].get('annual_fee'):
+        elif kind in ('tuition', 'admission') and structured.get('tuition') and (structured['tuition'].get('annual_fee') or structured['tuition'].get('raw_amount')):
             t_info = structured['tuition']
             for c_obj in university.courses.filter(is_active=True, is_approved=True, tuition_fee__isnull=True)[:15]:
                 if resolve_field_policy(c_obj, 'tuition_fee')[0] == POLICY_LOCKED:
@@ -2035,6 +2195,82 @@ def _find_matching_course(university, extracted):
         program_code=code,
         source_url='' if from_listing else src_url,
     )
+
+
+COUNTRY_EXPECTED_CURRENCIES = {
+    'Australia': ('AUD', 'USD'),
+    'United Kingdom': ('GBP', 'USD'),
+    'Canada': ('CAD', 'USD'),
+    'New Zealand': ('NZD', 'USD'),
+    'Malaysia': ('MYR', 'USD'),
+    'South Korea': ('KRW', 'USD'),
+}
+
+
+def validate_and_classify_course_data(university, extracted):
+    """
+    Validate extracted course data (currency, fee period, year/deadline currency, title, source URL)
+    and classify into the 6 verification statuses without auto-publishing conflicts.
+    Returns (verification_status, conflicts_list, extra_warnings).
+    """
+    conflicts = []
+    extra_warnings = []
+    country_name = getattr(getattr(university, 'country', None), 'name', '')
+    cur = (extracted.get('currency') or '').strip().upper()
+    fee = extracted.get('tuition_fee')
+    fee_period = (extracted.get('tuition_fee_period') or '').strip()
+    yr = (extracted.get('tuition_academic_year') or '').strip()
+    src_url = (extracted.get('official_source_url') or '').strip()
+    uni_site = (getattr(university, 'official_website', '') or '').strip()
+
+    expected_curs = COUNTRY_EXPECTED_CURRENCIES.get(country_name)
+    if cur and expected_curs and cur not in expected_curs:
+        conflicts.append(f"Currency '{cur}' does not match expected currencies {expected_curs} for {country_name}.")
+    if fee is not None and not fee_period:
+        extra_warnings.append('Tuition fee period is unspecified; left blank without assuming per year.')
+
+    current_year = date.today().year
+    is_outdated = False
+    if yr:
+        yrs = [int(y) for y in re.findall(r'20\d{2}', yr)]
+        if yrs and max(yrs) < current_year - 1:
+            is_outdated = True
+            extra_warnings.append(f'Academic year {yr} appears outdated (< {current_year - 1}).')
+
+    if uni_site and src_url and not _same_domain(src_url, uni_site):
+        conflicts.append(f"Source URL '{src_url}' differs from university official domain '{uni_site}'.")
+
+    valid_title, title_reason = validate_academic_program(
+        extracted.get('name', ''),
+        source_url=src_url,
+        program_code=extracted.get('program_code', ''),
+    )
+    if not valid_title:
+        conflicts.append(title_reason)
+
+    if conflicts:
+        return Course.VERIF_CONFLICTING, conflicts, extra_warnings
+    if is_outdated:
+        return Course.VERIF_OUTDATED, conflicts, extra_warnings
+
+    has_tuition = fee is not None or extracted.get('total_program_fee') is not None
+    has_eng = extracted.get('min_ielts_overall') is not None or extracted.get('min_pte_overall') is not None
+    has_acad = bool(
+        extracted.get('min_hsc_gpa') is not None
+        or extracted.get('min_bachelor_cgpa') is not None
+        or extracted.get('min_gpa_cgpa') is not None
+        or extracted.get('academic_background_requirements')
+    )
+    has_intake_dur = bool(extracted.get('intake') or extracted.get('duration'))
+    factual_groups = sum([has_tuition, has_eng, has_acad, has_intake_dur])
+
+    if not src_url:
+        return Course.VERIF_PENDING, conflicts, extra_warnings
+    if factual_groups >= 2:
+        return Course.VERIF_VERIFIED, conflicts, extra_warnings
+    if factual_groups == 1:
+        return Course.VERIF_PARTIAL, conflicts, extra_warnings
+    return Course.VERIF_MISSING, conflicts, extra_warnings
 
 
 def _to_str(val):
@@ -2227,11 +2463,19 @@ def _sync_normalized_course_records(university, course, extracted, res=None, cha
             field_name=p_field,
             defaults={
                 'source_url': src_url[:500],
+                'source_institution': university.name[:255],
+                'source_document': src_url.rsplit('/', 1)[-1][:255] if '.pdf' in src_url.lower() else 'Official Webpage',
+                'pdf_page_number': structured.get('pdf_page_number'),
+                'applicable_year': (course.tuition_academic_year or course.academic_year or '')[:32],
+                'applicable_intake': (course.intake or '')[:80],
                 'source_section': 'Official Course Page',
-                'extraction_method': 'structured_html_parser',
+                'extraction_method': (
+                    'pdf_extractor' if '.pdf' in src_url.lower()
+                    else ('json_ld_parser' if extracted.get('_confidence', {}).get('name') == Decimal('0.95') else 'structured_html_parser')
+                ),
                 'confidence_score': p_conf,
                 'evidence_excerpt': str(p_excerpt)[:500],
-                'verification_status': 'VERIFIED',
+                'verification_status': course.verification_status or 'VERIFIED',
                 'last_verified_at': now,
             },
         )
@@ -2273,15 +2517,35 @@ def _create_or_apply_field_changes(
         sync_settings = SyncSettings.get_solo()
 
     confidence_map = extracted.get('_confidence', {})
+    verif_status, conflicts, extra_warnings = validate_and_classify_course_data(university, extracted)
+    all_warnings = list(warnings or []) + extra_warnings + conflicts
 
     with transaction.atomic():
         if existing_course is None:
             new_course_kwargs = {
                 field_name: extracted[field_name]
                 for field_name in FACTUAL_COMPARE_FIELDS
+                if field_name in extracted
             }
+            for extra_k in (
+                'per_credit_fee',
+                'application_fee',
+                'credit_requirements',
+                'toefl_requirement',
+                'duolingo_requirement',
+                'topik_requirement',
+            ):
+                if extracted.get(extra_k):
+                    new_course_kwargs[extra_k] = extracted[extra_k]
             should_publish = bool(
-                auto_publish and confidence_map.get('name', Decimal('0.00')) >= Decimal('0.80')
+                auto_publish
+                and not conflicts
+                and verif_status != Course.VERIF_OUTDATED
+                and confidence_map.get('name', Decimal('0.00')) >= Decimal('0.80')
+                and bool((extracted.get('official_source_url') or '').strip())
+            )
+            final_verif = verif_status if should_publish else (
+                Course.VERIF_CONFLICTING if conflicts else Course.VERIF_PENDING
             )
             new_course = Course(
                 university=university,
@@ -2289,6 +2553,7 @@ def _create_or_apply_field_changes(
                 is_approved=should_publish,
                 is_active=should_publish,
                 is_verified=should_publish,
+                verification_status=final_verif,
                 verification_date=date.today() if should_publish else None,
                 is_demo=False,
                 last_checked_at=timezone.now(),
@@ -2303,8 +2568,8 @@ def _create_or_apply_field_changes(
                 target_course=new_course,
                 draft_type=CourseSyncDraft.TYPE_NEW_PROGRAM,
                 status=CourseSyncDraft.STATUS_APPROVED if should_publish else CourseSyncDraft.STATUS_PENDING,
-                extraction_warnings='\n'.join(warnings),
-                **{k: extracted[k] for k in FACTUAL_COMPARE_FIELDS},
+                extraction_warnings='\n'.join(all_warnings),
+                **{k: extracted[k] for k in FACTUAL_COMPARE_FIELDS if k in extracted},
             )
             _sync_normalized_course_records(university, new_course, extracted, res=res)
             return SourceCheckLog.OUTCOME_DRAFT_CREATED, new_course, 0, 0
@@ -2492,14 +2757,14 @@ def _build_robot_parser(base_url, fetcher):
 
 
 def fetch_with_retry(fetcher, url, max_retries=2, backoff_seconds=0.0):
-    """Retry transient network/5xx failures politely; never retry SSRF blocks or 401/403/404/429."""
+    """Retry transient network/5xx failures politely; never retry SSRF blocks, 304, or 401/403/404/429."""
     last_res = None
     for attempt in range(max_retries + 1):
         res = fetcher(url)
         last_res = res
         if (res.error or '').startswith('SSRF blocked:'):
             return res
-        if res.status == 200 or res.status in (401, 403, 404, 410, 429):
+        if res.status in (200, 304, 401, 403, 404, 410, 429):
             return res
         if attempt < max_retries and (res.status == 0 or res.status >= 500):
             if backoff_seconds > 0:
@@ -2545,6 +2810,14 @@ def run_university_discovery_sync(
     seed_base = _normalize_url(clean_cat or university.official_website)
     using_default_fetcher = fetcher is None
     if fetcher is None:
+        source_cache_headers = {
+            row['source_url']: (row['etag'], row['source_last_modified'])
+            for row in OfficialSource.objects.filter(university=university).values(
+                'source_url', 'etag', 'source_last_modified'
+            )
+            if row['etag'] or row['source_last_modified']
+        }
+
         def _scoped_fetcher(target_url):
             req_url = (target_url or '').strip()
             if req_url.lower().startswith('http://') and seed_base and _same_domain(req_url, seed_base):
@@ -2557,7 +2830,11 @@ def run_university_discovery_sync(
                 )
             except ValidationError as exc:
                 return FetchResult(url=req_url, status=0, error=f'SSRF blocked: {exc.messages[0]}')
-            res = default_http_fetcher(req_url)
+            cached_etag, cached_lm = source_cache_headers.get(_normalize_url(req_url), ('', ''))
+            if cached_etag or cached_lm:
+                res = default_http_fetcher(req_url, etag=cached_etag, last_modified=cached_lm)
+            else:
+                res = default_http_fetcher(req_url)
             if res.status == 200 and res.url and seed_base:
                 try:
                     validate_public_https_url(
@@ -2718,6 +2995,29 @@ def run_university_discovery_sync(
                 http_status=res.status or None,
                 outcome=SourceCheckLog.OUTCOME_BLOCKED,
                 message=blocked_reason,
+            )
+            continue
+
+        if res.status == 304:
+            if approved_course_pk:
+                Course.objects.filter(pk=approved_course_pk).update(
+                    source_check_missing=False,
+                    last_checked_at=timezone.now(),
+                )
+            OfficialSource.objects.filter(university=university, source_url=_normalize_url(url)[:500]).update(
+                http_status=304,
+                last_checked_at=timezone.now(),
+                verification_status='VERIFIED',
+                consecutive_failures=0,
+            )
+            SourceCheckLog.objects.create(
+                sync_run=sync_run,
+                university=university,
+                course_id=approved_course_pk,
+                source_url=url,
+                http_status=304,
+                outcome=SourceCheckLog.OUTCOME_UNCHANGED,
+                message='HTTP 304 Not Modified (ETag/Last-Modified unchanged).',
             )
             continue
 
@@ -2932,7 +3232,7 @@ def run_university_discovery_sync(
                     deferred_listing_candidates.append(cand)
 
     # Ingest real multi-program directory entries (A-Z / department lists) that were not individually deep-crawled
-    if len(deferred_listing_candidates) >= 3:
+    if len(deferred_listing_candidates) >= 2:
         for cand in deferred_listing_candidates:
             cand_url = _normalize_url(cand['official_source_url'])
             # If the individual page was already visited in the BFS loop above, prefer its deeper extraction
@@ -3282,6 +3582,18 @@ def enrich_university_course_details(
         if not extracted:
             failed += 1
             continue
+        if visited == 1 and not (
+            university.english_page_url and university.bangladesh_requirements_url and university.tuition_page_url
+        ):
+            from .source_adapters import extract_university_metadata_from_html
+            u_meta = extract_university_metadata_from_html(res.body, res.url or url)
+            u_upd = []
+            for mf in ('english_page_url', 'bangladesh_requirements_url', 'tuition_page_url', 'scholarship_page_url', 'admission_website'):
+                if u_meta.get(mf) and not getattr(university, mf):
+                    setattr(university, mf, u_meta[mf][:500])
+                    u_upd.append(mf)
+            if u_upd:
+                university.save(update_fields=u_upd)
         from core.services.ai_extractor import AiAssistedExtractor
 
         ai_structured = extracted.get('_structured') or {}
@@ -3347,6 +3659,13 @@ def enrich_university_course_details(
                 course.save()
             _sync_normalized_course_records(university, course, extracted, res=res, changed_field_names=changed)
             updated_courses += 1
+
+    # Also process linked university-wide tuition/English/Bangladesh/admission PDFs & subpages safely
+    if fetcher is not None:
+        try:
+            _enrich_university_linked_policies(university, fetcher, robot_parser, set())
+        except Exception:
+            pass
 
     total_active = Course.objects.filter(university=university, is_active=True, is_approved=True).count()
     return {

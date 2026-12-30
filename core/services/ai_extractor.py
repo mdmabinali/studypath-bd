@@ -7,6 +7,7 @@ verified structured fields backed by verbatim supporting_text and source URLs.
 
 from decimal import Decimal, InvalidOperation
 from html import unescape
+import io
 import json
 import os
 import re
@@ -41,18 +42,41 @@ KOREAN_FIELD_MAP = {
 }
 
 
-def extract_text_from_pdf_bytes(raw_bytes, max_chars=50000):
+def extract_text_from_pdf_bytes(raw_bytes, max_chars=60000):
     """
-    Lightweight pure-Python PDF text extractor for official university brochures/fee schedules.
-    Decompresses FlateDecode streams and extracts readable Tj / TJ literal text safely.
+    Extract official university PDF brochure/tuition/requirement text with page markers
+    using pypdf when available, falling back cleanly to pure-Python FlateDecode extraction.
     """
     if not raw_bytes or not isinstance(raw_bytes, (bytes, bytearray)):
         return ''
     if not raw_bytes.lstrip()[:8].startswith(b'%PDF'):
         return ''
 
+    # Primary strategy: structured page-by-page extraction via pypdf
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(raw_bytes), strict=False)
+        page_blocks = []
+        total_len = 0
+        for idx, page in enumerate(reader.pages[:40], start=1):
+            try:
+                page_txt = (page.extract_text() or '').strip()
+            except Exception:
+                page_txt = ''
+            if page_txt:
+                block = f'[PDF_PAGE {idx}]\n{page_txt}'
+                page_blocks.append(block)
+                total_len += len(block)
+                if total_len >= max_chars:
+                    break
+        if page_blocks:
+            return '\n'.join(page_blocks)[:max_chars]
+    except Exception:
+        pass
+
     chunks = []
-    # Scan compressed PDF object streams cleanly without external binary dependencies
+    # Fallback pure-Python FlateDecode scanner
     for match in re.finditer(rb'stream\r?\n(.*?)\r?\nendstream', raw_bytes, re.S):
         stream_data = match.group(1)
         decompressed = None
@@ -62,7 +86,6 @@ def extract_text_from_pdf_bytes(raw_bytes, max_chars=50000):
             decompressed = stream_data
         text_ops = re.findall(rb'\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*(?:Tj|\'|"|TJ)', decompressed)
         if not text_ops:
-            # Handle array TJ blocks like [(abc) -12 (def)] TJ
             for arr in re.findall(rb'\[(.*?)\]\s*TJ', decompressed, re.S):
                 parts = re.findall(rb'\(([^()\\]*(?:\\.[^()\\]*)*)\)', arr)
                 text_ops.extend(parts)
@@ -217,12 +240,19 @@ class AiAssistedExtractor:
             if not any(bad in cand_fac.lower() for bad in ('veterans', 'affairs', 'immigration')):
                 result['faculty_department'] = cand_fac[:255]
 
-        # 2. Tuition Fees (international-only strict check; separate annual vs per-credit/semester/total)
+        # 2. Tuition Fees (international-only strict check; handles inline & heading blocks like "International\n£23,200")
+        has_annual_context = bool(re.search(r'\b(?:per\s+year|per\s+annum|annual(?:ly)?|p\.a\.|each\s+year)\b', text, re.I))
+        has_semester_context = bool(re.search(r'\b(?:per\s+semester|\/semester|each\s+semester)\b|학기', text, re.I))
         fee_patterns = [
             (
                 'annual',
                 'per year',
-                r'(?:international(?:,\s*including\s*EU,?)?\s+students?\s*(?:\((?:per\s+annum|per\s+year|full[- ]time|annual)\))?|international(?:\s+students?)?(?:\s+annual)?\s+tuition(?:\s+fee)?|first\s+year\s+fee\s*\(international\)|annual\s+international\s+fee|overseas\s+tuition\s+fee)[^\n0-9]{0,40}?(?:\b(20[2-3][0-9](?:[-/]20[2-3][0-9])?)\b[^\n0-9]{0,25})?(AUD|GBP|CAD|NZD|MYR|KRW|USD|£|\$)?\s*(?!20[2-3][0-9]\b)([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{2})?|[0-9]{4,8})',
+                r'(?:international(?:,\s*including\s*EU,?)?\s+students?\s*(?:\((?:per\s+annum|per\s+year|full[- ]time|annual)\))?|international(?:\s+students?)?(?:\s+annual)?\s+tuition(?:\s+fee)?|first\s+year\s+fee\s*\(international\)|annual\s+international\s+fee|overseas\s+tuition\s+fee)[^\n0-9]{0,45}?(?:\b(20[2-3][0-9](?:[-/]20[2-3][0-9])?)\b[^\n0-9]{0,25})?(AUD|GBP|CAD|NZD|MYR|KRW|USD|RM|£|A\$|CA\$|NZ\$|\$)?\s*(?!20[2-3][0-9]\b)([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{2})?|[0-9]{4,8})',
+            ),
+            (
+                'heading_intl',
+                'per year' if has_annual_context else ('per semester' if has_semester_context else ''),
+                r'(?:^|\n)\s*(?:International(?:\s+students?)?|Overseas(?:\s+students?)?)\s*[:\n]+\s*(?:\b(20[2-3][0-9](?:[-/]\d{2,4})?)\b[:\s]*)?(AUD|GBP|CAD|NZD|MYR|KRW|USD|RM|£|A\$|CA\$|NZ\$|\$)\s*(?!20[2-3][0-9]\b)([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{2})?|[0-9]{4,8})',
             ),
             (
                 'per_credit',
@@ -239,7 +269,7 @@ class AiAssistedExtractor:
             m = re.search(pat, text, re.I)
             if m:
                 groups = m.groups()
-                if fee_type == 'annual':
+                if fee_type in ('annual', 'heading_intl'):
                     yr, cur, amt = groups
                 else:
                     yr, cur, amt = '', groups[0], groups[1]
@@ -251,15 +281,27 @@ class AiAssistedExtractor:
                     cur_norm = (cur or '').strip().upper()
                     if cur_norm == '£':
                         cur_norm = 'GBP'
+                    elif cur_norm == 'RM':
+                        cur_norm = 'MYR'
+                    elif cur_norm == 'A$':
+                        cur_norm = 'AUD'
+                    elif cur_norm == 'CA$':
+                        cur_norm = 'CAD'
+                    elif cur_norm == 'NZ$':
+                        cur_norm = 'NZD'
                     elif cur_norm == '₩':
                         cur_norm = 'KRW'
                     elif cur_norm in ('$', ''):
                         cur_norm = _infer_currency_by_url(source_url) or ('USD' if cur == '$' else '')
+                    normalized_fee_type = (
+                        'per_semester' if (fee_type == 'heading_intl' and unit == 'per semester')
+                        else ('annual' if fee_type == 'heading_intl' else fee_type)
+                    )
                     result['tuition'] = {
-                        'fee_type': fee_type,
+                        'fee_type': normalized_fee_type,
                         'fee_unit': unit,
                         'currency': cur_norm,
-                        'annual_fee': amount_dec if fee_type == 'annual' else None,
+                        'annual_fee': amount_dec if normalized_fee_type == 'annual' else None,
                         'total_program_fee': None,
                         'raw_amount': amount_dec,
                         'academic_year': yr or '',
@@ -494,5 +536,28 @@ class AiAssistedExtractor:
                 'duration': m_dur.group(1).strip()[:100] if m_dur else '',
                 'intake': clean_intake,
             }
+
+        # 7. Additional factual program tests, credit hours, application fees, and PDF page anchor
+        m_page = re.search(r'\[PDF_PAGE\s+(\d+)\]', text)
+        if m_page:
+            try:
+                result['pdf_page_number'] = int(m_page.group(1))
+            except ValueError:
+                pass
+        m_toefl = re.search(r'TOEFL(?:\s*(?:iBT|IBT))?[^\n0-9]{0,30}?(?:at\s+least\s+|minimum\s*(?:score\s*of)?\s*)?(?<!\d)(6\d|7\d|8\d|9\d|1[01]\d|120)(?!\d)', text, re.I)
+        if m_toefl:
+            result['toefl_requirement'] = f'TOEFL iBT {m_toefl.group(1)}'
+        m_duo = re.search(r'Duolingo(?:\s*English\s*Test)?[^\n0-9]{0,30}?(?:at\s+least\s+|minimum\s*)?(?<!\d)(8[5-9]|9\d|1[0-5]\d|160)(?!\d)', text, re.I)
+        if m_duo:
+            result['duolingo_requirement'] = f'Duolingo {m_duo.group(1)}'
+        m_topik = re.search(r'TOPIK\s*(?:Level|급)?\s*([1-6])', text, re.I)
+        if m_topik:
+            result['topik_requirement'] = f'TOPIK Level {m_topik.group(1)}'
+        m_cred = re.search(r'\b(\d{2,3}(?:\.\d)?)\s*(?:credit(?:\s*hours?|\s*points?)?|ECTS|학점)\b', text, re.I)
+        if m_cred:
+            result['credit_requirements'] = m_cred.group(0).strip()[:120]
+        m_appfee = re.search(r'application\s+fee[^\n0-9]{0,35}?(AUD|GBP|CAD|NZD|MYR|KRW|USD|£|\$|₩)?\s*([1-9][0-9,]{1,6})', text, re.I)
+        if m_appfee:
+            result['application_fee'] = m_appfee.group(0).strip()[:120]
 
         return result

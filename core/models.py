@@ -89,6 +89,17 @@ class Country(models.Model):
     )
     flag_emoji = models.CharField(max_length=16, blank=True, default='')
     display_order = models.PositiveSmallIntegerField(default=0)
+    sync_update_policy = models.CharField(
+        max_length=20,
+        choices=UPDATE_POLICY_OVERRIDE_CHOICES,
+        blank=True,
+        default='',
+        help_text='Country-level update policy (overrides global default unless overridden by university/course/field).',
+    )
+    auto_sync_enabled = models.BooleanField(
+        default=True,
+        help_text='Include this country in scheduled global discovery and synchronization runs.',
+    )
     is_active = models.BooleanField(default=True)
 
     class Meta:
@@ -142,6 +153,24 @@ class SyncSettings(models.Model):
         validators=[MinValueValidator(Decimal('0.50')), MaxValueValidator(Decimal('1.00'))],
         help_text='Minimum extraction confidence (0.50-1.00) required for AUTO_UPDATE.',
     )
+    CONTROL_IDLE = 'idle'
+    CONTROL_RUNNING = 'running'
+    CONTROL_PAUSED = 'paused'
+    CONTROL_STOPPED = 'stopped'
+    SYNC_CONTROL_CHOICES = [
+        (CONTROL_IDLE, 'Idle'),
+        (CONTROL_RUNNING, 'Running'),
+        (CONTROL_PAUSED, 'Paused'),
+        (CONTROL_STOPPED, 'Stopped'),
+    ]
+    sync_control_state = models.CharField(
+        max_length=20,
+        choices=SYNC_CONTROL_CHOICES,
+        default=CONTROL_IDLE,
+        help_text='Optional administrator control state for background/batch synchronization.',
+    )
+    next_scheduled_sync_at = models.DateTimeField(null=True, blank=True)
+    current_checkpoint_notes = models.CharField(max_length=255, blank=True, default='')
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -174,6 +203,10 @@ class University(models.Model):
     INSTITUTION_TYPE_NATIONAL = 'national'
     INSTITUTION_TYPE_RESEARCH = 'research'
     INSTITUTION_TYPE_SPECIALIST = 'specialist'
+    INSTITUTION_TYPE_UNIVERSITY_COLLEGE = 'university_college'
+    INSTITUTION_TYPE_INDEPENDENT_COLLEGE = 'independent_college'
+    INSTITUTION_TYPE_VOCATIONAL = 'vocational'
+    INSTITUTION_TYPE_NON_DEGREE = 'non_degree'
     INSTITUTION_TYPE_BRANCH = 'branch_campus'
     INSTITUTION_TYPE_RECOGNIZED_HEI = 'recognized_hei'
     INSTITUTION_TYPE_CHOICES = [
@@ -182,17 +215,23 @@ class University(models.Model):
         (INSTITUTION_TYPE_NATIONAL, 'National University'),
         (INSTITUTION_TYPE_RESEARCH, 'Research University'),
         (INSTITUTION_TYPE_SPECIALIST, 'Specialist University'),
+        (INSTITUTION_TYPE_UNIVERSITY_COLLEGE, 'University College'),
+        (INSTITUTION_TYPE_INDEPENDENT_COLLEGE, 'Independent College'),
+        (INSTITUTION_TYPE_VOCATIONAL, 'Vocational Institution'),
+        (INSTITUTION_TYPE_NON_DEGREE, 'Non-Degree Provider'),
         (INSTITUTION_TYPE_BRANCH, 'International Branch Campus'),
         (INSTITUTION_TYPE_RECOGNIZED_HEI, 'Recognised Degree-Awarding HEI'),
     ]
 
     INSTITUTION_STATUS_ACTIVE = 'active'
     INSTITUTION_STATUS_SUSPENDED = 'suspended'
+    INSTITUTION_STATUS_MERGED = 'merged'
     INSTITUTION_STATUS_CLOSED = 'closed'
     INSTITUTION_STATUS_UNVERIFIED = 'unverified'
     INSTITUTION_STATUS_CHOICES = [
         (INSTITUTION_STATUS_ACTIVE, 'Active'),
         (INSTITUTION_STATUS_SUSPENDED, 'Suspended'),
+        (INSTITUTION_STATUS_MERGED, 'Merged'),
         (INSTITUTION_STATUS_CLOSED, 'Closed'),
         (INSTITUTION_STATUS_UNVERIFIED, 'Unverified'),
     ]
@@ -269,6 +308,8 @@ class University(models.Model):
     main_campus = models.CharField(max_length=255, blank=True, default='')
     city = models.CharField(max_length=120, blank=True, default='')
     state_province = models.CharField(max_length=120, blank=True, default='', verbose_name='State / Province')
+    established_year = models.PositiveSmallIntegerField(null=True, blank=True)
+    admission_contact_email = models.CharField(max_length=254, blank=True, default='')
     description = models.TextField(blank=True, default='')
     accreditation_information = models.TextField(blank=True, default='')
     LOGO_VERIFIED_LOCAL = 'verified_local'
@@ -654,6 +695,10 @@ class Course(models.Model):
         help_text='Total full-program fee if explicitly published separately from annual tuition.',
     )
     additional_mandatory_fees = models.TextField(blank=True, default='')
+    per_credit_fee = models.CharField(max_length=120, blank=True, default='')
+    application_fee = models.CharField(max_length=120, blank=True, default='')
+    initial_deposit = models.CharField(max_length=120, blank=True, default='')
+    credit_requirements = models.CharField(max_length=120, blank=True, default='')
     tuition_source_url = models.URLField(max_length=500, blank=True, default='')
     duration = models.CharField(
         max_length=100,
@@ -754,6 +799,9 @@ class Course(models.Model):
         default='',
         verbose_name='PTE band / skill requirements',
     )
+    toefl_requirement = models.CharField(max_length=80, blank=True, default='')
+    duolingo_requirement = models.CharField(max_length=80, blank=True, default='')
+    topik_requirement = models.CharField(max_length=80, blank=True, default='')
     moi_policy = models.CharField(
         max_length=24,
         choices=MOI_POLICY_CHOICES,
@@ -809,6 +857,9 @@ class Course(models.Model):
     )
     subject_prerequisites = models.TextField(blank=True, default='')
     additional_requirements = models.TextField(blank=True, default='')
+    work_experience_requirement = models.CharField(max_length=255, blank=True, default='')
+    portfolio_interview_requirement = models.CharField(max_length=255, blank=True, default='')
+    required_documents = models.TextField(blank=True, default='')
     scholarship_details = models.TextField(
         blank=True,
         default='',
@@ -823,6 +874,26 @@ class Course(models.Model):
     is_verified = models.BooleanField(
         default=False,
         help_text='Marked True when verified against official course sources.',
+    )
+    VERIF_VERIFIED = 'VERIFIED'
+    VERIF_PARTIAL = 'PARTIALLY_VERIFIED'
+    VERIF_MISSING = 'MISSING_INFORMATION'
+    VERIF_CONFLICTING = 'CONFLICTING_INFORMATION'
+    VERIF_OUTDATED = 'OUTDATED_INFORMATION'
+    VERIF_PENDING = 'PENDING_REVIEW'
+    COURSE_VERIFICATION_CHOICES = [
+        (VERIF_VERIFIED, 'Verified'),
+        (VERIF_PARTIAL, 'Partially Verified'),
+        (VERIF_MISSING, 'Missing Information'),
+        (VERIF_CONFLICTING, 'Conflicting Information'),
+        (VERIF_OUTDATED, 'Outdated Information'),
+        (VERIF_PENDING, 'Pending Review'),
+    ]
+    verification_status = models.CharField(
+        max_length=32,
+        choices=COURSE_VERIFICATION_CHOICES,
+        default=VERIF_MISSING,
+        db_index=True,
     )
 
     requirement_template = models.ForeignKey(
@@ -1161,6 +1232,9 @@ class CourseSyncDraft(models.Model):
     academic_background_requirements = models.TextField(blank=True, default='')
     subject_prerequisites = models.TextField(blank=True, default='')
     additional_requirements = models.TextField(blank=True, default='')
+    work_experience_requirement = models.CharField(max_length=255, blank=True, default='')
+    portfolio_interview_requirement = models.CharField(max_length=255, blank=True, default='')
+    required_documents = models.TextField(blank=True, default='')
     scholarship_details = models.TextField(blank=True, default='')
     official_source_url = models.URLField(blank=True, default='')
 
@@ -1697,6 +1771,11 @@ class FieldProvenance(models.Model):
     )
     field_name = models.CharField(max_length=80, db_index=True)
     source_url = models.URLField(max_length=500, blank=True, default='')
+    source_institution = models.CharField(max_length=255, blank=True, default='')
+    source_document = models.CharField(max_length=255, blank=True, default='')
+    pdf_page_number = models.PositiveIntegerField(null=True, blank=True)
+    applicable_year = models.CharField(max_length=32, blank=True, default='')
+    applicable_intake = models.CharField(max_length=80, blank=True, default='')
     source_section = models.CharField(max_length=120, blank=True, default='')
     extraction_method = models.CharField(max_length=60, blank=True, default='structured_parser')
     confidence_score = models.DecimalField(
@@ -1705,6 +1784,7 @@ class FieldProvenance(models.Model):
         default=Decimal('0.80'),
         validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('1.00'))],
     )
+    previous_value = models.TextField(blank=True, default='')
     evidence_excerpt = models.TextField(blank=True, default='')
     verification_status = models.CharField(max_length=32, blank=True, default='VERIFIED')
     last_verified_at = models.DateTimeField(null=True, blank=True)
@@ -1878,6 +1958,7 @@ class OfficialSource(models.Model):
         related_name='official_sources',
     )
     source_type = models.CharField(max_length=48, default='course_page')
+    url_category = models.CharField(max_length=40, blank=True, default='general')
     source_url = models.URLField(max_length=500)
     canonical_url = models.URLField(max_length=500, blank=True, default='')
     page_title = models.CharField(max_length=255, blank=True, default='')
@@ -1889,6 +1970,8 @@ class OfficialSource(models.Model):
     first_discovered_at = models.DateTimeField(auto_now_add=True)
     last_checked_at = models.DateTimeField(null=True, blank=True)
     last_successful_fetch_at = models.DateTimeField(null=True, blank=True)
+    consecutive_failures = models.PositiveSmallIntegerField(default=0)
+    next_retry_at = models.DateTimeField(null=True, blank=True)
     verification_status = models.CharField(max_length=32, blank=True, default='PENDING')
     error_message = models.TextField(blank=True, default='')
 

@@ -113,11 +113,13 @@ class CourseFieldPolicyInline(admin.TabularInline):
 class SyncSettingsAdmin(admin.ModelAdmin):
     list_display = (
         'default_update_policy',
+        'sync_control_state',
         'daily_sync_enabled',
         'daily_sync_hour',
         'sync_interval_hours',
         'default_max_pages_per_run',
         'high_confidence_threshold',
+        'next_scheduled_sync_at',
         'updated_at',
     )
 
@@ -172,9 +174,9 @@ class LockedFieldPolicyAdmin(admin.ModelAdmin):
 
 @admin.register(Country)
 class CountryAdmin(admin.ModelAdmin):
-    list_display = ('display_order', 'flag_emoji', 'name', 'display_name', 'is_active')
+    list_display = ('display_order', 'flag_emoji', 'name', 'display_name', 'sync_update_policy', 'auto_sync_enabled', 'is_active')
     list_display_links = ('name',)
-    list_editable = ('display_order', 'is_active')
+    list_editable = ('display_order', 'sync_update_policy', 'auto_sync_enabled', 'is_active')
     prepopulated_fields = {'slug': ('name',)}
     search_fields = ('name', 'display_name')
 
@@ -584,12 +586,39 @@ class CourseAdmin(admin.ModelAdmin):
         if not self.has_view_or_change_permission(request):
             raise PermissionDenied
 
-        from django.db.models import Q
+        from .services.automation_pipeline import GlobalAutomationPipeline, MissingDataRecoveryService
 
         if request.method == 'POST':
             if not self.has_change_permission(request):
                 raise PermissionDenied
             action_type = request.POST.get('action_type', '')
+            if action_type == 'pause_sync':
+                GlobalAutomationPipeline.set_control_state(SyncSettings.CONTROL_PAUSED, 'Paused from Admin Dashboard')
+                self.message_user(request, 'Synchronization paused cleanly at current checkpoint.', level=messages.WARNING)
+                return redirect('admin:core_course_data_quality')
+            if action_type == 'stop_sync':
+                GlobalAutomationPipeline.set_control_state(SyncSettings.CONTROL_STOPPED, 'Stopped from Admin Dashboard')
+                self.message_user(request, 'Synchronization stopped cleanly.', level=messages.WARNING)
+                return redirect('admin:core_course_data_quality')
+            if action_type == 'resume_sync':
+                GlobalAutomationPipeline.set_control_state(SyncSettings.CONTROL_IDLE, 'Resumed from Admin Dashboard')
+                stats = GlobalAutomationPipeline.process_queue_batch(max_tasks=5, max_pages=8, max_courses=4)
+                self.message_user(request, f"Resumed queue batch: {stats['completed']} completed, {stats['blocked']} blocked, {stats['failed']} failed.", level=messages.SUCCESS)
+                return redirect('admin:core_course_data_quality')
+            if action_type == 'discover_country':
+                c_id = request.POST.get('country_id', '')
+                target_countries = list(Country.objects.filter(pk=c_id, is_active=True)) if c_id else None
+                res = GlobalAutomationPipeline.run_country_discovery_and_resolution(
+                    countries=target_countries, resolve_domains_limit=15, verify_domains_limit=5
+                )
+                self.message_user(request, f'Country discovery completed: {res}', level=messages.SUCCESS)
+                return redirect('admin:core_course_data_quality')
+            if action_type == 'enqueue_missing':
+                c_id = request.POST.get('country_id', '')
+                country_obj = Country.objects.filter(pk=c_id, is_active=True).first() if c_id else None
+                added = MissingDataRecoveryService.enqueue_incomplete_targets(country=country_obj)
+                self.message_user(request, f'Enqueued {added} automated recovery task(s).', level=messages.SUCCESS)
+                return redirect('admin:core_course_data_quality')
             if action_type == 'retry_failed':
                 requeued = CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_FAILED).update(
                     status=CrawlQueueTask.STATUS_PENDING,
@@ -619,25 +648,55 @@ class CourseAdmin(admin.ModelAdmin):
         country_rows = generate_full_database_quality_audit()
         active_courses = Course.objects.filter(is_active=True, is_approved=True, is_duplicate_merged=False)
         last_run = SourceSyncRun.objects.order_by('-started_at').first()
+        cfg = SyncSettings.get_solo()
+        pending_queue = CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_PENDING).count()
+        completed_queue = CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_COMPLETED).count()
+        running_queue = CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_RUNNING).count()
+        blocked_queue = CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_BLOCKED).count()
+        failed_queue = CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_FAILED).count()
+        total_queue = pending_queue + completed_queue + running_queue + blocked_queue + failed_queue
+        total_courses_cnt = active_courses.count()
+        bd_covered_total = sum(r['bd_rules_covered'] for r in country_rows)
+        missing_tuition_total = sum(r['missing_tuition'] for r in country_rows)
+        missing_english_total = sum(r['missing_english'] for r in country_rows)
         summary = {
             'total_universities': sum(r['active_universities'] for r in country_rows),
             'verified_universities': sum(r['total_recognized'] for r in country_rows),
+            'verified_domains': sum(r['verified_domains'] for r in country_rows),
             'unis_without_courses': sum(r['universities_without_courses'] for r in country_rows),
+            'verified_logos': sum(r['verified_logos'] for r in country_rows),
             'missing_logos': sum(r['missing_logos'] for r in country_rows),
-            'total_courses': active_courses.count(),
-            'missing_tuition': sum(r['missing_tuition'] for r in country_rows),
+            'qs_ranked': sum(r['qs_ranked'] for r in country_rows),
+            'total_courses': total_courses_cnt,
+            'tuition_covered': max(0, total_courses_cnt - missing_tuition_total),
+            'missing_tuition': missing_tuition_total,
+            'english_covered': max(0, total_courses_cnt - missing_english_total),
             'missing_scholarships_unis': sum(r['missing_scholarships_unis'] for r in country_rows),
             'missing_ielts': active_courses.filter(min_ielts_overall__isnull=True).count(),
             'missing_pte': active_courses.filter(min_pte_overall__isnull=True).count(),
+            'bd_rules_covered': bd_covered_total,
             'missing_bangladesh': sum(r['missing_bangladesh_requirements'] for r in country_rows),
             'missing_intakes': sum(r['missing_intakes'] for r in country_rows),
             'missing_sources': sum(r['missing_source_urls'] for r in country_rows),
-            'pending_drafts': CourseSyncDraft.objects.filter(status=CourseSyncDraft.STATUS_PENDING).count(),
+            'pending_drafts': sum(r['pending_drafts_only'] for r in country_rows),
+            'unapproved_courses': sum(r['unapproved_courses'] for r in country_rows),
             'outdated_records': sum(r['outdated_records'] for r in country_rows),
-            'failed_tasks': CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_FAILED).count(),
+            'restricted_websites': sum(r['restricted_websites'] for r in country_rows),
+            'failed_websites': sum(r['failed_websites'] for r in country_rows),
+            'total_tasks': total_queue,
+            'completed_tasks': completed_queue,
+            'running_tasks': running_queue,
+            'blocked_tasks': blocked_queue,
+            'failed_tasks': failed_queue,
+            'pending_queue_tasks': pending_queue,
+            'est_remaining_minutes': round((pending_queue * 12) / 60, 1) if pending_queue else 0,
+            'last_checkpoint': CrawlQueueTask.objects.filter(finished_at__isnull=False).order_by('-finished_at').first(),
             'duplicate_records': sum(r['duplicate_records_merged'] for r in country_rows),
             'last_sync': last_run.started_at if last_run else None,
-            'daily_sync_enabled': SyncSettings.get_solo().daily_sync_enabled,
+            'next_sync': cfg.next_scheduled_sync_at,
+            'sync_control_state': cfg.sync_control_state,
+            'checkpoint_notes': cfg.current_checkpoint_notes,
+            'daily_sync_enabled': cfg.daily_sync_enabled,
         }
         return TemplateResponse(
             request,
@@ -648,6 +707,7 @@ class CourseAdmin(admin.ModelAdmin):
                 'opts': self.model._meta,
                 'summary': summary,
                 'country_rows': country_rows,
+                'countries': Country.objects.filter(is_active=True).order_by('display_order', 'name'),
                 'universities_for_scan': University.objects.filter(is_active=True).exclude(official_website='').select_related('country').order_by('country__name', 'name'),
             },
         )

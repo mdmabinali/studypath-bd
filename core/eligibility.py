@@ -666,6 +666,12 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
             f'Official MOI policy: {course.get_moi_policy_display()}{moi_note}. '
             'Confirm whether your Bangladeshi institution meets all published MOI conditions.'
         )
+    if getattr(course, 'topik_requirement', ''):
+        reasons.append(f"Korean proficiency noted: {course.topik_requirement}.")
+    if getattr(course, 'toefl_requirement', '') and (profile is None or not profile.has_english_test):
+        reasons.append(f"Alternative accepted English test listed: {course.toefl_requirement}.")
+    if getattr(course, 'duolingo_requirement', '') and (profile is None or not profile.has_english_test):
+        reasons.append(f"Alternative accepted English test listed: {course.duolingo_requirement}.")
 
     if overall_status == STATUS_ELIGIBLE:
         if subject_match['applies'] and subject_match['explanation']:
