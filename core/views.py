@@ -243,7 +243,11 @@ def _serialize_course(course, university_scholarships=None, eligibility=None):
         'faculty_department': course.faculty_department,
         'course_overview': course.course_overview,
         'study_mode': course.study_mode,
+        'teaching_language': course.teaching_language or 'Unknown',
         'tuition_fee': f'{course.tuition_fee:,.2f}' if course.tuition_fee is not None else '',
+        'semester_tuition_fee': (
+            f'{course.semester_tuition_fee:,.2f}' if course.semester_tuition_fee is not None else ''
+        ),
         'currency': course.currency,
         'tuition_academic_year': course.tuition_academic_year,
         'tuition_fee_period': course.tuition_fee_period,
@@ -251,6 +255,11 @@ def _serialize_course(course, university_scholarships=None, eligibility=None):
             f'{course.total_program_fee:,.2f}' if course.total_program_fee is not None else ''
         ),
         'additional_mandatory_fees': course.additional_mandatory_fees,
+        'application_fee': course.application_fee,
+        'initial_deposit': course.initial_deposit,
+        'toefl_requirement': course.toefl_requirement,
+        'duolingo_requirement': course.duolingo_requirement,
+        'topik_requirement': course.topik_requirement,
         'tuition_source_url': course.tuition_source_url,
         'duration': course.duration,
         'campus': course.campus,

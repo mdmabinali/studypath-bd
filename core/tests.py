@@ -1710,6 +1710,7 @@ class Phase6SmartRecommendationsAndSyncTests(TestCase):
             name='Bachelor of Computer Science',
             program_code='S306',
             degree_level=Course.DEGREE_BACHELORS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             faculty_department='Faculty of Science, Engineering and Built Environment',
             course_overview='Undergraduate computing and software design degree.',
             study_mode='Full-time, On-campus',
@@ -1749,6 +1750,7 @@ class Phase6SmartRecommendationsAndSyncTests(TestCase):
             name='Bachelor of Nursing',
             program_code='H326',
             degree_level=Course.DEGREE_BACHELORS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_hsc_gpa=Decimal('4.00'),
             min_ielts_overall=Decimal('7.0'),
             min_ielts_listening=Decimal('7.0'),
@@ -2333,6 +2335,7 @@ class Phase8AcceptanceTests14Scenarios(TestCase):
             university=self.uni_match,
             name='Bachelor of Computing Official',
             degree_level=Course.DEGREE_BACHELORS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_hsc_gpa=Decimal('4.00'),
             min_ielts_overall=Decimal('6.5'),
             tuition_fee=Decimal('38000.00'),
@@ -2348,6 +2351,7 @@ class Phase8AcceptanceTests14Scenarios(TestCase):
             university=self.uni_match,
             name='Master of Computing Official',
             degree_level=Course.DEGREE_MASTERS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_bachelor_cgpa=Decimal('3.20'),
             min_ielts_overall=Decimal('6.5'),
             min_pte_overall=58,
@@ -2840,6 +2844,7 @@ class SubjectMajorAndRecommendationTests(TestCase):
             university=cls.manchester,
             name='MSc Computer Science',
             degree_level=Course.DEGREE_MASTERS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_bachelor_cgpa=Decimal('3.00'),
             min_ielts_overall=Decimal('6.5'),
             academic_background_requirements='2:1 honours degree in Computer Science or closely related computing discipline',
@@ -2908,6 +2913,7 @@ class SubjectMajorAndRecommendationTests(TestCase):
             university=cls.manchester,
             name='MSc International Business and Management',
             degree_level=Course.DEGREE_MASTERS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_bachelor_cgpa=Decimal('3.00'),
             min_ielts_overall=Decimal('6.5'),
             academic_background_requirements='Honours degree in Business Administration, Management, Economics or Finance',
@@ -2953,6 +2959,7 @@ class SubjectMajorAndRecommendationTests(TestCase):
             university=cls.manchester,
             name='MSc Electrical Power Systems Engineering',
             degree_level=Course.DEGREE_MASTERS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_bachelor_cgpa=Decimal('3.00'),
             min_ielts_overall=Decimal('6.5'),
             academic_background_requirements='Honours degree in Electrical and Electronic Engineering',
@@ -2977,6 +2984,7 @@ class SubjectMajorAndRecommendationTests(TestCase):
             university=cls.manchester,
             name='MA TESOL (Teaching English to Speakers of Other Languages)',
             degree_level=Course.DEGREE_MASTERS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_bachelor_cgpa=Decimal('3.00'),
             min_ielts_overall=Decimal('6.5'),
             academic_background_requirements='Honours degree in English, English Literature, or Education',
@@ -3000,6 +3008,7 @@ class SubjectMajorAndRecommendationTests(TestCase):
             university=cls.monash,
             name='Master of Information Technology (Conversion)',
             degree_level=Course.DEGREE_MASTERS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_bachelor_cgpa=Decimal('3.00'),
             min_ielts_overall=Decimal('6.5'),
             academic_background_requirements='Conversion course open to graduates from any discipline with no prior computing required',
@@ -3448,6 +3457,7 @@ class StrictEligibilityFilteringAndDeduplicationTests(TestCase):
             university=cls.manitoba,
             name='Master of Public Administration',
             degree_level=Course.DEGREE_MASTERS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_bachelor_cgpa=Decimal('3.00'),
             min_ielts_overall=Decimal('6.5'),
             academic_background_requirements='Honours degree in Public Administration or Political Science',
@@ -3468,6 +3478,7 @@ class StrictEligibilityFilteringAndDeduplicationTests(TestCase):
             university=cls.manitoba,
             name='Master of Public Policy',
             degree_level=Course.DEGREE_MASTERS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_bachelor_cgpa=Decimal('3.00'),
             min_ielts_overall=Decimal('6.5'),
             academic_background_requirements='Honours degree in Public Administration or Economics',
@@ -3945,6 +3956,7 @@ class Phase1CriticalDataQualityAndMatchingTests(TestCase):
             university=self.um,
             name='Bachelor of Science in Computing',
             degree_level=Course.DEGREE_BACHELORS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_gpa_cgpa=Decimal('4.00'),
             grading_scale='HSC GPA 5.00',
             min_ielts_overall=Decimal('6.0'),
@@ -4099,6 +4111,7 @@ class Phase1CriticalDataQualityAndMatchingTests(TestCase):
             university=self.jcu,
             name='Master of Public Health',
             degree_level=Course.DEGREE_MASTERS,
+            teaching_language=Course.TEACHING_LANG_ENGLISH,
             min_gpa_cgpa=Decimal('2.80'),
             grading_scale='CGPA 4.00',
             academic_background_requirements='Bachelor degree in Public Health or related field',
@@ -4797,7 +4810,7 @@ class Phase4AutonomousPipelineTests(TestCase):
                 return FetchResult(
                     url=url,
                     status=200,
-                    body='<html><body><h1>Bachelor of Cyber Security</h1><p>Tuition fee 5,200,000 KRW per semester</p><p>Minimum GPA of 4.00 out of 5.00</p><p>TOPIK Level 4</p><p>IELTS 6.0</p></body></html>',
+                    body='<html><body><h1>Bachelor of Cyber Security</h1><p>English and Korean tracks available</p><p>Tuition fee 5,200,000 KRW per semester</p><p>Minimum GPA of 4.00 out of 5.00</p><p>TOPIK Level 4</p><p>IELTS 6.0</p></body></html>',
                 )
             if url == 'https://sru.ac.kr/en/programs/ai':
                 return FetchResult(url=url, status=304)
@@ -4904,6 +4917,238 @@ class Phase4AutonomousPipelineTests(TestCase):
                 row['bd_rules_covered'] + row['missing_bangladesh_requirements'],
                 row['total_active_courses'],
             )
+
+
+class Phase42QualityCorrectionTests(TestCase):
+    """Phase 4.2 regression tests for language Unknown guard, annual vs total fees, title cleaning, BD rules, matching, locks, and queue resume."""
+
+    def setUp(self):
+        self.au, _ = Country.objects.get_or_create(slug='australia', defaults={'name': 'Australia', 'display_order': 1})
+        self.uk, _ = Country.objects.get_or_create(slug='united-kingdom', defaults={'name': 'United Kingdom', 'display_order': 2})
+        self.my, _ = Country.objects.get_or_create(slug='malaysia', defaults={'name': 'Malaysia', 'display_order': 5})
+        self.kr, _ = Country.objects.get_or_create(slug='south-korea', defaults={'name': 'South Korea', 'display_order': 6})
+
+    def test_01_unknown_teaching_language_default_and_no_false_verified_match(self):
+        from .course_discovery import extract_course_from_html
+        from .eligibility import evaluate_course_eligibility
+        from .services.data_quality_repair import audit_and_fix_teaching_languages
+
+        extracted, reason, _ = extract_course_from_html(
+            '<html><body><h1>Master of AI</h1><p>Tuition fee KRW 4,500,000 per semester</p></body></html>',
+            'https://www.sejong.ac.kr/grad/ai',
+        )
+        self.assertIsNotNone(extracted)
+        self.assertEqual(extracted['teaching_language'], Course.TEACHING_LANG_UNKNOWN)
+
+        uni = University.objects.create(country=self.kr, name='Sejong Test', official_website='https://www.sejong.ac.kr/')
+        # Unverified English default should become Unknown via repair audit
+        kr_course = Course.objects.create(
+            university=uni,
+            name='글로벌자유전공학부',
+            degree_level=Course.DEGREE_BACHELORS,
+            teaching_language='English',
+            min_hsc_gpa=Decimal('4.00'),
+            min_ielts_overall=Decimal('6.0'),
+            official_source_url='https://www.sejong.ac.kr/kor/liberal',
+            verification_date=date(2026, 12, 15),
+            is_verified=True,
+            is_approved=True,
+            is_active=True,
+        )
+        # Another course has locked teaching_language and must stay preserved
+        locked_course = Course.objects.create(
+            university=uni,
+            name='Bachelor of Computer Engineering',
+            degree_level=Course.DEGREE_BACHELORS,
+            teaching_language='English',
+            official_source_url='https://www.sejong.ac.kr/eng/ce',
+            is_approved=True,
+            is_active=True,
+        )
+        FieldSyncPolicy.objects.create(course=locked_course, field_name='teaching_language', policy=POLICY_LOCKED)
+
+        audit_res = audit_and_fix_teaching_languages(apply=True)
+        self.assertGreaterEqual(audit_res['set_unknown'], 1)
+        kr_course.refresh_from_db()
+        locked_course.refresh_from_db()
+        self.assertEqual(kr_course.teaching_language, Course.TEACHING_LANG_UNKNOWN)
+        self.assertEqual(locked_course.teaching_language, Course.TEACHING_LANG_ENGLISH)
+        self.assertTrue(CourseChangeHistory.objects.filter(course=kr_course, field_name='teaching_language', new_value='Unknown').exists())
+
+        profile = StudentProfile.objects.create(
+            first_name='Tariq', last_name='Hasan', mobile='+8801712340000', email='tariq@example.com',
+            ssc_gpa=Decimal('4.90'), ssc_passing_year=2021, hsc_gpa=Decimal('4.80'), hsc_passing_year=2023,
+            ielts_overall=Decimal('6.5'),
+        )
+        ev = evaluate_course_eligibility(profile, kr_course)
+        self.assertNotEqual(ev['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
+        self.assertEqual(ev['status_label'], 'More Information Required')
+
+    def test_02_tuition_fee_annual_vs_total_deposit_credit_domestic_and_lock(self):
+        from .services.ai_extractor import AiAssistedExtractor
+        from .services.data_quality_repair import audit_and_fix_tuition_fees
+
+        # Extractor must reject £3,000 deposit and keep £11,600/none cleanly or reject domestic £11,600
+        bham_txt = 'Fees (UK/Ireland)\nAnnual tuition fee: £11,600\nInternational students will need to pay a £3,000 deposit within one month of receiving an offer.'
+        bham_parsed = AiAssistedExtractor.extract_structured_fields(bham_txt, 'https://www.birmingham.ac.uk/endodontics')
+        self.assertEqual(bham_parsed['initial_deposit'], 'GBP 3000.00')
+        self.assertIsNone(bham_parsed['tuition'])
+
+        # Repair UTAS AUD 513,607 total vs AUD 92,950 annual
+        utas = University.objects.create(country=self.au, name='University of Tasmania Test', official_website='https://www.utas.edu.au/')
+        utas_med = Course.objects.create(
+            university=utas,
+            name='Bachelor of Medical Science and Doctor of Medicine',
+            degree_level=Course.DEGREE_BACHELORS,
+            tuition_fee=Decimal('513607.00'),
+            currency='AUD',
+            tuition_fee_period='per year',
+            official_source_url='https://www.utas.edu.au/courses/h3x',
+            is_approved=True,
+            is_active=True,
+        )
+        TuitionFee.objects.create(
+            course=utas_med,
+            applicant_category='International',
+            fee_type='annual',
+            currency='AUD',
+            annual_fee=Decimal('513607.00'),
+            supporting_text='international student tuition fee: $92,950',
+        )
+
+        # Repair Birmingham deposit + UM total MYR fee + Manchester per 30 credits
+        bham = University.objects.create(country=self.uk, name='University of Birmingham Test', official_website='https://www.birmingham.ac.uk/')
+        bham_msc = Course.objects.create(
+            university=bham, name='Endodontics MSc', degree_level=Course.DEGREE_MASTERS,
+            tuition_fee=Decimal('3000.00'), currency='GBP', tuition_fee_period='per year',
+            official_source_url='https://www.birmingham.ac.uk/endodontics', is_approved=True, is_active=True,
+        )
+        TuitionFee.objects.create(course=bham_msc, fee_type='annual', currency='GBP', annual_fee=Decimal('3000.00'), supporting_text='will need to pay a £3,000')
+
+        um = University.objects.create(country=self.my, name='Universiti Malaya Test', official_website='https://study.um.edu.my/')
+        um_acc = Course.objects.create(
+            university=um, name='Bachelor in Accounting', degree_level=Course.DEGREE_BACHELORS,
+            tuition_fee=Decimal('99100.00'), currency='MYR', tuition_fee_period='',
+            official_source_url='https://study.um.edu.my/acc', is_approved=True, is_active=True,
+        )
+
+        man = University.objects.create(country=self.uk, name='University of Manchester Test', official_website='https://www.manchester.ac.uk/')
+        man_mla = Course.objects.create(
+            university=man, name='Master of Landscape Architecture MLA', degree_level=Course.DEGREE_MASTERS,
+            tuition_fee=Decimal('4750.00'), currency='GBP', tuition_fee_period='per year',
+            official_source_url='https://www.manchester.ac.uk/mla', is_approved=True, is_active=True,
+        )
+
+        # Locked tuition_fee must remain untouched
+        locked_course = Course.objects.create(
+            university=man, name='MSc Data Science Locked', degree_level=Course.DEGREE_MASTERS,
+            tuition_fee=Decimal('130000.00'), currency='GBP', tuition_fee_period='per year',
+            is_approved=True, is_active=True,
+        )
+        FieldSyncPolicy.objects.create(course=locked_course, field_name='tuition_fee', policy=POLICY_LOCKED)
+
+        res = audit_and_fix_tuition_fees(apply=True)
+        self.assertGreaterEqual(res['utas_split_total_vs_annual'], 1)
+        self.assertGreaterEqual(res['deposit_moved'], 1)
+        self.assertGreaterEqual(res['total_program_moved'], 1)
+        self.assertGreaterEqual(res['per_credit_moved'], 1)
+
+        utas_med.refresh_from_db()
+        bham_msc.refresh_from_db()
+        um_acc.refresh_from_db()
+        man_mla.refresh_from_db()
+        locked_course.refresh_from_db()
+
+        self.assertEqual(utas_med.tuition_fee, Decimal('92950.00'))
+        self.assertEqual(utas_med.total_program_fee, Decimal('513607.00'))
+        self.assertEqual(utas_med.tuition_fee_period, 'per year')
+        self.assertIsNone(bham_msc.tuition_fee)
+        self.assertEqual(bham_msc.initial_deposit, 'GBP 3000.00')
+        self.assertIsNone(um_acc.tuition_fee)
+        self.assertEqual(um_acc.total_program_fee, Decimal('99100.00'))
+        self.assertEqual(um_acc.tuition_fee_period, 'total program')
+        self.assertIsNone(man_mla.tuition_fee)
+        self.assertEqual(man_mla.per_credit_fee, 'GBP 4750.00 per 30 credits')
+        self.assertEqual(locked_course.tuition_fee, Decimal('130000.00'))
+
+    def test_03_course_name_cleaning_bd_reclassification_and_finite_queue_resume(self):
+        from .services.automation_pipeline import GlobalAutomationPipeline, MissingDataRecoveryService
+        from .services.data_quality_repair import audit_and_clean_bd_requirements, audit_and_clean_course_names
+        from .source_adapters import generate_full_database_quality_audit
+
+        strath = University.objects.create(country=self.uk, name='University of Strathclyde Test', official_website='https://www.strath.ac.uk/')
+        c_dirty = Course.objects.create(
+            university=strath,
+            name='BA Hons Accounting Professional servicesOnline services',
+            degree_level=Course.DEGREE_BACHELORS,
+            official_source_url='https://www.strath.ac.uk/courses/acc',
+            is_approved=True,
+            is_active=True,
+        )
+        c_junk = Course.objects.create(
+            university=strath,
+            name='Learn more',
+            degree_level=Course.DEGREE_MASTERS,
+            official_source_url='https://www.strath.ac.uk/learn-more',
+            is_approved=True,
+            is_active=True,
+        )
+        # Bogus Bangladesh row without BD terms vs genuine BD row
+        AcademicRequirement.objects.create(
+            course=c_dirty,
+            applicant_country='Bangladesh',
+            qualification_level=Course.DEGREE_BACHELORS,
+            supporting_text='entry requirements, or fees, or to discontinue programmes. Applicants SAT/ACT.',
+        )
+        c_real_bd = Course.objects.create(
+            university=strath,
+            name='BSc Software Engineering',
+            degree_level=Course.DEGREE_BACHELORS,
+            official_source_url='https://www.strath.ac.uk/courses/se',
+            is_approved=True,
+            is_active=True,
+        )
+        AcademicRequirement.objects.create(
+            course=c_real_bd,
+            applicant_country='Bangladesh',
+            qualification_level=Course.DEGREE_BACHELORS,
+            minimum_gpa=Decimal('4.50'),
+            maximum_gpa_scale=Decimal('5.00'),
+            supporting_text='Bangladesh Higher Secondary Certificate (HSC) GPA 4.50 out of 5.00 required.',
+        )
+
+        name_res = audit_and_clean_course_names(apply=True)
+        bd_res = audit_and_clean_bd_requirements(apply=True)
+        c_dirty.refresh_from_db()
+        c_junk.refresh_from_db()
+
+        self.assertEqual(c_dirty.name, 'BA Hons Accounting')
+        self.assertFalse(c_junk.is_approved)
+        self.assertTrue(CourseChangeHistory.objects.filter(course=c_dirty, field_name='name').exists())
+        self.assertGreaterEqual(bd_res['reclassified_generic_rows'], 1)
+        self.assertEqual(bd_res['verified_bd_rows'], 1)
+
+        uk_row = next(r for r in generate_full_database_quality_audit() if r['country'] == 'United Kingdom')
+        self.assertEqual(uk_row['explicit_bd_specific'], 1)
+        self.assertEqual(uk_row['explicit_bd_specific'] + uk_row['missing_bangladesh_requirements'], uk_row['total_active_courses'])
+        self.assertGreaterEqual(uk_row['official_equivalency_rules'] + uk_row['generic_academic_requirements'], 0)
+
+        # Finite queue deduplication & process_all_permitted_queue resume test
+        first_added = MissingDataRecoveryService.enqueue_incomplete_targets(country=self.uk)
+        second_added = MissingDataRecoveryService.enqueue_incomplete_targets(country=self.uk)
+        self.assertGreater(first_added, 0)
+        self.assertEqual(second_added, 0)
+        agg = GlobalAutomationPipeline.process_all_permitted_queue(
+            country=self.uk,
+            batch_size=5,
+            max_batches=3,
+            fetcher=lambda u: FetchResult(url=u, status=403, body='Access denied'),
+        )
+        self.assertGreaterEqual(agg['processed'], 1)
+        # Re-enqueuing blocked tasks must NOT create duplicates
+        third_added = MissingDataRecoveryService.enqueue_incomplete_targets(country=self.uk)
+        self.assertEqual(third_added, 0)
+
 
 
 

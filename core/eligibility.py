@@ -543,6 +543,9 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
         and (getattr(course, 'official_source_url', '') or '').strip()
         and getattr(course, 'verification_date', None) is not None
     )
+    teaching_lang = (getattr(course, 'teaching_language', '') or '').strip()
+    teaching_lang_unknown = teaching_lang in ('', 'Unknown', getattr(Course, 'TEACHING_LANG_UNKNOWN', 'Unknown'))
+    non_english_medium = teaching_lang in ('Korean', 'Other', getattr(Course, 'TEACHING_LANG_KOREAN', 'Korean'))
 
     academic_status, academic_state, academic_reasons, academic_comparisons, has_academic_req, acad_missing_data = _evaluate_academic(
         profile, course
@@ -611,6 +614,13 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
         match_status = 'profile_incomplete'
         status_label = STATUS_LABELS[STATUS_PROFILE_INCOMPLETE]
         result_group = 'verification'
+    elif teaching_lang_unknown or non_english_medium:
+        # Unknown or non-English medium must never be classified as Verified Match for English-assessed routes
+        overall_status = STATUS_INSUFFICIENT_INFO
+        internal_status = INTERNAL_INSUFFICIENT
+        match_status = 'teaching_language_unverified' if teaching_lang_unknown else 'non_english_track_verification_required'
+        status_label = STATUS_LABELS[STATUS_INSUFFICIENT_INFO]
+        result_group = 'verification'
     elif academic_state == STATE_PASS and english_state == STATE_PASS:
         result_group = 'matched'
         if subject_match['applies']:
@@ -657,6 +667,14 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
     if not has_verified_source:
         reasons.append(
             'Official course verification is incomplete (missing verified flag, official source URL, or verification date).'
+        )
+    if teaching_lang_unknown:
+        reasons.append(
+            'Teaching language is not verified on the official course page and is marked Unknown.'
+        )
+    elif non_english_medium:
+        reasons.append(
+            f'Published teaching language is {teaching_lang}; confirm language-track requirements before applying.'
         )
     if course.moi_policy in (Course.MOI_ACCEPTED, Course.MOI_CONDITIONAL) and (
         profile is None or not profile.has_english_test
@@ -730,11 +748,16 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
         missing_reqs.append('Verified Bangladesh-equivalent academic threshold')
     if not has_verified_source:
         missing_reqs.append('Verified official course source & verification date')
+    if teaching_lang_unknown:
+        missing_reqs.append('Verified teaching language')
+    elif non_english_medium:
+        missing_reqs.append(f'Confirmation of {teaching_lang}-medium proficiency')
     if subject_match['applies'] and subject_match.get('category') == MATCH_SUBJECT_NOT_PROVIDED:
         missing_reqs.append("Bachelor's Subject / Major")
 
     checks = {
         'source_verification': STATE_PASS if has_verified_source else STATE_UNKNOWN,
+        'teaching_language': STATE_UNKNOWN if (teaching_lang_unknown or non_english_medium) else STATE_PASS,
         'academic': academic_state,
         'english': english_state,
         'prerequisites': prereq_state,

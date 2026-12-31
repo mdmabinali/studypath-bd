@@ -47,7 +47,9 @@ from .models import (
 from core.services.ai_extractor import (
     AiAssistedExtractor,
     KOREAN_DEGREE_MARKERS,
+    classify_tuition_match_context,
     extract_text_from_pdf_bytes,
+    verify_teaching_language_from_text,
 )
 
 DEFAULT_USER_AGENT = 'StudyPathBD-SyncBot/1.0 (+http://127.0.0.1)'
@@ -113,6 +115,15 @@ NON_PROGRAM_TITLE_MARKERS = (
     'why study',
     'for entry in 20',
     'study levels explained',
+    'quickmenu',
+    'skip to content',
+    'learn more',
+    'apply now',
+    'contact us',
+    'download ',
+    ' brochure',
+    'programs for graduates',
+    '지원 프로그램',
     '바로가기',
     '사업단',
     '원서접수',
@@ -150,7 +161,51 @@ GENERIC_HUB_EXACT_TITLES = frozenset({
     'mba courses',
     'mba programmes',
     'bachelor degrees',
+    'learn more',
+    'apply now',
+    'contact us',
 })
+
+COURSE_TITLE_NOISE_RE = re.compile(
+    r'(?:'
+    r'(?:professional\s+services\s*)?online\s+services'
+    r'|professional\s+services'
+    r'|student\s+services'
+    r'|fees\s+and\s+scholarships'
+    r'|apply\s+now'
+    r'|contact\s+us'
+    r'|learn\s+more'
+    r'|read\s+more'
+    r'|view\s+(?:course|details|more)'
+    r'|skip\s+to\s+(?:main\s+)?content'
+    r'|quickmenu'
+    r')\s*$',
+    re.I,
+)
+
+
+def clean_course_title(raw_title):
+    """Strip navigation/button/service badge contamination while keeping real academic titles intact."""
+    cleaned = re.sub(r'[\r\n\t]+', ' ', unescape(raw_title or ''))
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip(' -|:•')
+    # Strip trailing UCAS/directory promo cards embedded in course links (e.g. "Accounting (BA Hons) Undergraduate UCAS code: NN41 Study ...")
+    cleaned = re.split(
+        r'\s+(?:Undergraduate\s+UCAS\s+code\s*:|Postgraduate\s+Taught\s+|Study\s+[A-Z][^|]{0,40}\s+at\s+an\s+award-winning)',
+        cleaned,
+        maxsplit=1,
+        flags=re.I,
+    )[0].strip(' -|:•')
+    # Iteratively strip trailing UI badges (e.g. Strathclyde "Professional servicesOnline services")
+    for _ in range(3):
+        updated = COURSE_TITLE_NOISE_RE.sub('', cleaned).strip(' -|:•')
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = re.sub(r'^(?:skip\s+to\s+(?:main\s+)?content|quickmenu)\s*[-|:•]?\s*', '', cleaned, flags=re.I).strip()
+    if re.fullmatch(r'\((?:undergraduate|graduate)\s+major\)', cleaned, re.I):
+        return ''
+    return re.sub(r'\s+', ' ', cleaned).strip(' -|:•')
+
 
 SCHOLARSHIP_NOISE_RE = re.compile(
     r'\b(?:welcome\s+to|photo\s+gallery|event\s+highlights|vision\s*&\s*mission|'
@@ -178,7 +233,7 @@ def validate_academic_program(title, source_url='', program_code='', overview=''
     Distinguish genuine academic awards from non-program campus/admin/promo pages.
     Returns (is_valid: bool, reason: str).
     """
-    clean_title = re.sub(r'\s+', ' ', (title or '')).strip()
+    clean_title = clean_course_title(title)
     lower = clean_title.lower()
     url_lower = (source_url or '').lower()
 
@@ -317,6 +372,9 @@ CATALOGUE_LINK_KEYWORDS = (
     'academic_departments',
     'degreeundergraduate',
     'degreegraduate',
+    'schools-department',
+    'admission-guide',
+    'iadmissions',
     '/academics/',
 )
 
@@ -326,12 +384,16 @@ FACTUAL_COMPARE_FIELDS = (
     'degree_level',
     'faculty_department',
     'study_mode',
+    'teaching_language',
     'tuition_fee',
+    'semester_tuition_fee',
     'currency',
     'tuition_academic_year',
     'tuition_fee_period',
     'total_program_fee',
     'additional_mandatory_fees',
+    'initial_deposit',
+    'application_fee',
     'duration',
     'campus',
     'intake',
@@ -949,8 +1011,11 @@ def _extract_courses_from_listing_page(html_body, page_url, university_url='', l
     def _add_candidate(norm_name, deg_level, source_url, campus=''):
         if len(candidates) >= limit or not norm_name or not deg_level:
             return
-        clean_nm = re.sub(r'\s+', ' ', norm_name).strip(' -|:•')
+        clean_nm = clean_course_title(norm_name)
         if len(clean_nm) < 8 or len(clean_nm) > 155 or clean_nm.lower() in GENERIC_LISTING_NAV_LABELS:
+            return
+        is_valid_cand, _cand_reason = validate_academic_program(clean_nm, source_url=source_url)
+        if not is_valid_cand:
             return
         dedup_key = (clean_nm.lower(), deg_level)
         if dedup_key in seen_keys:
@@ -964,12 +1029,16 @@ def _extract_courses_from_listing_page(html_body, page_url, university_url='', l
             'degree_level': deg_level,
             'faculty_department': '',
             'study_mode': '',
+            'teaching_language': Course.TEACHING_LANG_UNKNOWN,
             'tuition_fee': None,
+            'semester_tuition_fee': None,
             'currency': currency[:10] if currency else '',
             'tuition_academic_year': '',
             'tuition_fee_period': '',
             'total_program_fee': None,
             'additional_mandatory_fees': '',
+            'initial_deposit': '',
+            'application_fee': '',
             'duration': '',
             'campus': (campus or '')[:255],
             'intake': '',
@@ -1075,8 +1144,8 @@ def _extract_courses_from_listing_page(html_body, page_url, university_url='', l
             raw_text,
             maxsplit=1,
             flags=re.I,
-        )[0].strip(' -|:•')
-        cand_title = clean_anchor or raw_text
+        )[0]
+        cand_title = clean_course_title(clean_anchor or raw_text) or clean_course_title(raw_text)
 
         deg_level, _reason = classify_degree_level(cand_title, abs_url)
         if not deg_level and is_kr_dept_dir and kr_dir_level and len(cand_title) <= 95:
@@ -1184,6 +1253,10 @@ def extract_course_from_html(html, source_url):
         course_name = raw_title.split('|')[0].strip() if '|' in raw_title else raw_title
         confidence['name'] = Decimal('0.82') if classify_degree_level(course_name, source_url=source_url)[0] else Decimal('0.65')
 
+    course_name = clean_course_title(course_name)
+    valid_prog, invalid_prog_reason = validate_academic_program(course_name, source_url=source_url)
+    if not valid_prog:
+        return None, invalid_prog_reason, warnings
     degree_level, skip_reason = classify_degree_level(course_name, source_url=source_url)
     if not degree_level:
         return None, skip_reason, warnings
@@ -1266,8 +1339,11 @@ def extract_course_from_html(html, source_url):
             intake = m_entry_yr.group(1).strip()
             confidence['intake'] = Decimal('0.86')
 
-    # International tuition fee, currency, academic year, and fee period
+    # International tuition fee, total fee, semester fee, deposit, currency, academic year, and fee period
     tuition_fee = None
+    total_program_fee = None
+    semester_tuition_fee = None
+    initial_deposit = ''
     currency = ''
     tuition_academic_year = ''
     tuition_fee_period = ''
@@ -1276,65 +1352,137 @@ def extract_course_from_html(html, source_url):
         offers = ld_course['offers']
         if offers.get('price') is not None:
             try:
-                tuition_fee = Decimal(str(offers['price']).replace(',', '')).quantize(Decimal('0.01'))
-                currency = str(offers.get('priceCurrency') or '').strip().upper()
-                confidence['tuition_fee'] = Decimal('0.95')
+                cand_ld = Decimal(str(offers['price']).replace(',', '')).quantize(Decimal('0.01'))
+                cur_ld = str(offers.get('priceCurrency') or '').strip().upper()
+                unit_ld = str(offers.get('unitText') or '').strip()
+                if 'total' in unit_ld.lower():
+                    total_program_fee = cand_ld
+                    tuition_fee_period = 'total program'
+                    confidence['total_program_fee'] = Decimal('0.95')
+                elif 'semester' in unit_ld.lower():
+                    semester_tuition_fee = cand_ld
+                    tuition_fee_period = 'per semester'
+                    confidence['semester_tuition_fee'] = Decimal('0.95')
+                else:
+                    tuition_fee = cand_ld
+                    confidence['tuition_fee'] = Decimal('0.95')
+                    if offers.get('priceSpecification') or offers.get('unitText'):
+                        tuition_fee_period = unit_ld or 'per year'
+                        confidence['tuition_fee_period'] = Decimal('0.90')
+                currency = cur_ld
                 if currency:
                     confidence['currency'] = Decimal('0.95')
-                if offers.get('priceSpecification') or offers.get('unitText'):
-                    tuition_fee_period = str(offers.get('unitText') or 'per year')
-                    confidence['tuition_fee_period'] = Decimal('0.90')
             except InvalidOperation:
                 tuition_fee = None
 
-    if tuition_fee is None:
+    if tuition_fee is None and total_program_fee is None and semester_tuition_fee is None:
         intl_patterns = [
             (
-                'first year',
-                r'(?:First year fee\s*\(international\))\s*[:\n]*(?:.*?\b(20[2-3][0-9])\b\s*[:\n]*)?\s*(AUD|GBP|CAD|NZD|MYR|KRW|USD|\$|£)?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,7}(?:\.[0-9]{2})?)',
+                'total',
+                'total program',
+                r'(?:Total\s+(?:indicative\s+)?(?:course|program(?:me)?|tuition)?\s*fee|Total\s+international\s+fee)\s*[:\n ]*(?:.*?\b(20[2-3][0-9])\b\s*[:\n]*)?\s*(AUD|GBP|CAD|NZD|MYR|KRW|USD|RM|A\$|CA\$|NZ\$|\$|£)?\s*(?!20[2-3][0-9](?!\d))([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,7}(?:\.[0-9]{2})?)',
             ),
             (
+                'first_year',
+                'first year',
+                r'(?:First year fee\s*\(international\))\s*[:\n]*(?:.*?\b(20[2-3][0-9])\b\s*[:\n]*)?\s*(AUD|GBP|CAD|NZD|MYR|KRW|USD|RM|A\$|CA\$|NZ\$|\$|£)?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,7}(?:\.[0-9]{2})?)',
+            ),
+            (
+                'annual',
                 'per year',
-                r'(?:International(?:,\s*including\s*EU,?)?\s*students?\s*(?:\((?:per\s+annum|per\s+year|full[- ]time|annual)\))?|International tuition(?: fee)?|Annual international fee)\s*[:\n ]*(?:.*?\b(20[2-3][0-9])\b\s*[:\n]*)?\s*(AUD|GBP|CAD|NZD|MYR|KRW|USD|\$|£)?\s*(?!20[2-3][0-9](?!\d))([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,7}(?:\.[0-9]{2})?)',
+                r'(?:International(?:,\s*including\s*EU,?)?\s*students?\s*(?:\((?:per\s+annum|per\s+year|full[- ]time|annual)\))?|International(?:\s+student)?\s+tuition(?:\s+fee)?|Annual international fee)\s*[:\n ]*(?:.*?\b(20[2-3][0-9])\b\s*[:\n]*)?\s*(AUD|GBP|CAD|NZD|MYR|KRW|USD|RM|A\$|CA\$|NZ\$|\$|£)?\s*(?!20[2-3][0-9](?!\d))([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,7}(?:\.[0-9]{2})?)',
             ),
         ]
-        for period_label, pat in intl_patterns:
-            m_fee = re.search(pat, full_text, re.I | re.S)
-            if m_fee:
+        for period_type, period_label, pat in intl_patterns:
+            for m_fee in re.finditer(pat, full_text, re.I | re.S):
                 yr, cur, amt = m_fee.groups()
-                tuition_academic_year = yr or ''
                 try:
-                    tuition_fee = Decimal(amt.replace(',', '')).quantize(Decimal('0.01'))
-                    tuition_fee_period = period_label
+                    cand_amt = Decimal(amt.replace(',', '')).quantize(Decimal('0.01'))
+                except InvalidOperation:
+                    continue
+                if cand_amt <= 0:
+                    continue
+                if cur and cur not in ('$', '£', 'RM', 'A$', 'CA$', 'NZ$'):
+                    cand_cur = cur.upper()
+                elif cur == '£':
+                    cand_cur = 'GBP'
+                elif cur == 'RM':
+                    cand_cur = 'MYR'
+                elif cur == 'A$':
+                    cand_cur = 'AUD'
+                elif cur == 'CA$':
+                    cand_cur = 'CAD'
+                elif cur == 'NZ$':
+                    cand_cur = 'NZD'
+                else:
+                    cand_cur = _infer_currency_from_url(source_url)
+
+                ctx_check = classify_tuition_match_context(
+                    full_text,
+                    m_fee.start(),
+                    m_fee.end(),
+                    cand_amt,
+                    cand_cur,
+                    candidate_type=period_type,
+                    candidate_unit=period_label,
+                )
+                if ctx_check.get('is_deposit') and not initial_deposit:
+                    initial_deposit = f'{cand_cur} {cand_amt}'.strip()[:120]
+                if not ctx_check.get('accepted'):
+                    continue
+
+                res_type = ctx_check['fee_type']
+                res_unit = ctx_check['fee_unit']
+                if res_type == 'total':
+                    if total_program_fee is None:
+                        total_program_fee = cand_amt
+                        currency = currency or cand_cur
+                        tuition_academic_year = tuition_academic_year or (yr or '')
+                        if not tuition_fee_period:
+                            tuition_fee_period = 'total program'
+                        confidence['total_program_fee'] = Decimal('0.90')
+                        if currency:
+                            confidence['currency'] = Decimal('0.90')
+                    continue
+                if res_type == 'per_credit':
+                    continue
+                if res_type == 'per_semester':
+                    semester_tuition_fee = cand_amt
+                    currency = cand_cur
+                    tuition_fee_period = 'per semester'
+                    confidence['semester_tuition_fee'] = Decimal('0.90')
+                    confidence['tuition_fee_period'] = Decimal('0.88')
+                    if yr:
+                        tuition_academic_year = yr
+                        confidence['tuition_academic_year'] = Decimal('0.90')
+                    break
+                if res_type in ('annual', 'first_year'):
+                    tuition_fee = cand_amt
+                    currency = cand_cur
+                    tuition_fee_period = res_unit
+                    tuition_academic_year = yr or ''
                     confidence['tuition_fee'] = Decimal('0.90')
                     confidence['tuition_fee_period'] = Decimal('0.88')
                     if tuition_academic_year:
                         confidence['tuition_academic_year'] = Decimal('0.90')
-                    if cur and cur not in ('$', '£'):
-                        currency = cur.upper()
-                        confidence['currency'] = Decimal('0.92')
-                    elif cur == '£':
-                        currency = 'GBP'
-                        confidence['currency'] = Decimal('0.88')
-                    else:
-                        currency = _infer_currency_from_url(source_url)
-                        if currency:
-                            confidence['currency'] = Decimal('0.80')
-                except InvalidOperation:
-                    tuition_fee = None
+                    if currency:
+                        confidence['currency'] = Decimal('0.90')
+                    break
+            if tuition_fee is not None or semester_tuition_fee is not None:
                 break
 
-    if tuition_fee is not None and not tuition_academic_year:
+    if (tuition_fee is not None or total_program_fee is not None) and not tuition_academic_year:
         m_yr = re.search(r'Course fees[^\n]{0,80}\b(20[2-3][0-9])\b', full_text, re.I)
         if m_yr:
             tuition_academic_year = m_yr.group(1)
             confidence['tuition_academic_year'] = Decimal('0.86')
 
-    # Optional explicit fee period hint if not already captured
+    # Never invent 'per year' unless an explicit period phrase immediately precedes/follows
     if tuition_fee is not None and not tuition_fee_period:
-        m_period = re.search(r'\b(per year|annual|per semester|first year)\b', full_text, re.I)
+        m_period = re.search(r'(?:tuition|fee)[^\n]{0,60}\b(per year|per annum|annual|per semester|first year)\b', full_text, re.I)
         if m_period:
-            tuition_fee_period = m_period.group(1).lower()
+            p_raw = m_period.group(1).lower()
+            tuition_fee_period = 'per year' if p_raw in ('per annum', 'annual') else p_raw
             confidence['tuition_fee_period'] = Decimal('0.70')
 
     # IELTS requirements
@@ -1496,19 +1644,39 @@ def extract_course_from_html(html, source_url):
         _normalize_url(source_url),
         degree_level=degree_level,
     )
-    if tuition_fee is None and structured.get('tuition'):
+    teaching_language = structured.get('teaching_language') or verify_teaching_language_from_text(full_text)[0] or Course.TEACHING_LANG_UNKNOWN
+    if teaching_language != Course.TEACHING_LANG_UNKNOWN:
+        confidence['teaching_language'] = Decimal('0.88')
+    if not initial_deposit and structured.get('initial_deposit'):
+        initial_deposit = structured['initial_deposit'][:120]
+
+    if structured.get('tuition'):
         t_obj = structured['tuition']
-        raw_amt = t_obj.get('annual_fee') or t_obj.get('raw_amount')
-        if raw_amt is not None and t_obj.get('fee_type') in ('annual', 'per_semester'):
-            tuition_fee = raw_amt
+        f_type = t_obj.get('fee_type')
+        if f_type in ('annual', 'first_year') and tuition_fee is None and t_obj.get('annual_fee') is not None:
+            tuition_fee = t_obj['annual_fee']
             currency = t_obj['currency'] or currency
             tuition_academic_year = t_obj['academic_year'] or tuition_academic_year
             tuition_fee_period = t_obj['fee_unit'] or tuition_fee_period
             confidence['tuition_fee'] = Decimal('0.88')
-            if currency:
-                confidence['currency'] = Decimal('0.88')
-            if tuition_fee_period:
-                confidence['tuition_fee_period'] = Decimal('0.86')
+        elif f_type == 'per_semester' and semester_tuition_fee is None and (t_obj.get('semester_tuition_fee') or t_obj.get('raw_amount')):
+            semester_tuition_fee = t_obj.get('semester_tuition_fee') or t_obj.get('raw_amount')
+            currency = t_obj['currency'] or currency
+            tuition_academic_year = t_obj['academic_year'] or tuition_academic_year
+            if not tuition_fee_period:
+                tuition_fee_period = 'per semester'
+            confidence['semester_tuition_fee'] = Decimal('0.88')
+        elif f_type == 'total' and total_program_fee is None and (t_obj.get('total_program_fee') or t_obj.get('raw_amount')):
+            total_program_fee = t_obj.get('total_program_fee') or t_obj.get('raw_amount')
+            currency = t_obj['currency'] or currency
+            tuition_academic_year = t_obj['academic_year'] or tuition_academic_year
+            if not tuition_fee_period:
+                tuition_fee_period = 'total program'
+            confidence['total_program_fee'] = Decimal('0.88')
+        if currency:
+            confidence['currency'] = Decimal('0.88')
+        if tuition_fee_period:
+            confidence['tuition_fee_period'] = Decimal('0.86')
     per_credit_fee = ''
     if structured.get('tuition') and structured['tuition'].get('fee_type') == 'per_credit':
         t_obj = structured['tuition']
@@ -1555,13 +1723,16 @@ def extract_course_from_html(html, source_url):
         'degree_level': degree_level,
         'faculty_department': faculty_department,
         'study_mode': study_mode,
+        'teaching_language': teaching_language,
         'tuition_fee': tuition_fee,
+        'semester_tuition_fee': semester_tuition_fee,
         'currency': currency[:10],
         'tuition_academic_year': tuition_academic_year[:32],
         'tuition_fee_period': tuition_fee_period[:40],
-        'total_program_fee': None,
+        'total_program_fee': total_program_fee,
         'per_credit_fee': per_credit_fee,
         'application_fee': application_fee,
+        'initial_deposit': initial_deposit,
         'credit_requirements': credit_requirements,
         'toefl_requirement': toefl_requirement,
         'duolingo_requirement': duolingo_requirement,
@@ -1671,6 +1842,9 @@ def _classify_link_priority(url, link_dict):
         deg, _ = classify_degree_level(link_txt, url)
         if deg in (Course.DEGREE_BACHELORS, Course.DEGREE_MASTERS):
             return 'program'
+    if '.ac.kr' in lower and any(w in link_low for w in ('schools &', 'department', 'academics', 'undergraduate', 'postgraduate', 'graduate', 'admission guide', 'curriculum', 'majors')):
+        if not any(b in lower for b in ('overseas-dispatch', 'exchange', 'outbound')):
+            return 'catalogue'
     if any(kw in lower for kw in CATALOGUE_LINK_KEYWORDS):
         return 'catalogue'
     return None
@@ -1755,7 +1929,11 @@ def discover_catalogue_url(university, fetcher, robot_parser):
     Return university.course_catalogue_url (unless stale/noisy) or discover it from
     official website navigation, also populating undergrad_catalogue_url / postgrad_catalogue_url.
     """
-    if university.course_catalogue_url and not _is_noisy_catalogue_url(university.course_catalogue_url):
+    if (
+        university.course_catalogue_url
+        and not _is_noisy_catalogue_url(university.course_catalogue_url)
+        and _normalize_url(university.course_catalogue_url) != _normalize_url(university.official_website)
+    ):
         return _normalize_url(university.course_catalogue_url), None
 
     site_url = _normalize_url(university.official_website)
@@ -1798,10 +1976,15 @@ def discover_catalogue_url(university, fetcher, robot_parser):
         reg_dom = registrable_domain(site_url)
         for sub_cand in (
             f'https://oia.{reg_dom}/',
+            f'https://admission.{reg_dom}/',
+            f'https://admissions.{reg_dom}/',
+            f'https://graduate.{reg_dom}/',
             f'https://en.{reg_dom}/',
             f'https://eng.{reg_dom}/',
             f"{site_url.rstrip('/')}/en/",
             f"{site_url.rstrip('/')}/eng/",
+            f"{site_url.rstrip('/')}/english/",
+            f"{site_url.rstrip('/')}/global/",
         ):
             sub_res = fetcher(sub_cand)
             if sub_res.status == 200 and '<a ' in (sub_res.body or '').lower() and not _is_blocked_or_captcha(sub_res):
@@ -1975,15 +2158,24 @@ def _enrich_university_linked_policies(university, fetcher, robot_parser, visite
                     },
                 )
             acad = structured.get('academic') or {}
-            if kind == 'bangladesh' and (acad.get('minimum_gpa') or acad.get('supporting_text')):
-                # Store Bangladesh-specific HSC / Bachelor structured rules cleanly against active courses
-                m_hsc = re.search(r'(?:HSC|Higher Secondary Certificate)[^\n.]{0,120}?([0-5](?:\.[0-9]{1,2})?)', text, re.I)
-                m_b_yr = re.search(r'(?:four[\s-]year|4[\s-]year|three[\s-]year|3[\s-]year)\s+Bachelor[^\n.]{0,140}', text, re.I)
+            m_hsc = re.search(r'(?:HSC|Higher Secondary Certificate)[^\n.]{0,120}?([0-5](?:\.[0-9]{1,2})?)', text, re.I)
+            m_b_yr = re.search(r'(?:four[\s-]year|4[\s-]year|three[\s-]year|3[\s-]year)\s+Bachelor[^\n.]{0,140}', text, re.I)
+            bd_text_evidence = (acad.get('supporting_text') or '').strip()
+            has_genuine_bd = bool(
+                m_hsc
+                or m_b_yr
+                or (
+                    re.search(r'\b(bangladesh|hsc|ssc|higher\s+secondary\s+certificate)\b', bd_text_evidence, re.I)
+                    and re.search(r'\b(gpa|cgpa|division|%|honours|bachelor|equivalent|year|grade)\b', bd_text_evidence, re.I)
+                    and not re.search(r'discontinue\s+programmes|sat/act', bd_text_evidence, re.I)
+                )
+            )
+            if kind == 'bangladesh' and has_genuine_bd:
                 bd_courses = list(university.courses.filter(is_active=True, is_approved=True).order_by('id')[:25])
                 for c_obj in bd_courses:
                     q_gpa = acad.get('minimum_gpa')
                     q_scale = acad.get('maximum_gpa_scale')
-                    q_text = acad.get('supporting_text') or text[:400]
+                    q_text = bd_text_evidence or text[:400]
                     if c_obj.degree_level == Course.DEGREE_BACHELORS and m_hsc:
                         try:
                             q_gpa = Decimal(m_hsc.group(1)).quantize(Decimal('0.01'))
@@ -2006,19 +2198,20 @@ def _enrich_university_linked_policies(university, fetcher, robot_parser, visite
                             'last_verified_at': now,
                         },
                     )
-        elif kind in ('tuition', 'admission') and structured.get('tuition') and (structured['tuition'].get('annual_fee') or structured['tuition'].get('raw_amount')):
+        elif kind in ('tuition', 'admission') and structured.get('tuition') and structured['tuition'].get('fee_type') in ('annual', 'first_year', 'total', 'per_semester'):
             t_info = structured['tuition']
-            for c_obj in university.courses.filter(is_active=True, is_approved=True, tuition_fee__isnull=True)[:15]:
+            for c_obj in university.courses.filter(is_active=True, is_approved=True, tuition_fee__isnull=True, total_program_fee__isnull=True)[:15]:
                 if resolve_field_policy(c_obj, 'tuition_fee')[0] == POLICY_LOCKED:
                     continue
                 if t_info.get('currency'):
                     TuitionFee.objects.update_or_create(
                         course=c_obj,
                         applicant_category='International',
-                        fee_type=t_info.get('fee_type') or 'annual',
+                        fee_type=t_info.get('fee_type') or 'unspecified',
                         defaults={
                             'currency': t_info['currency'],
-                            'annual_fee': t_info['annual_fee'],
+                            'annual_fee': t_info.get('annual_fee'),
+                            'total_program_fee': t_info.get('total_program_fee'),
                             'fee_unit': t_info.get('fee_unit') or '',
                             'academic_year': t_info.get('academic_year') or '',
                             'official_source_url': norm[:500],
@@ -2333,16 +2526,22 @@ def _sync_normalized_course_records(university, course, extracted, res=None, cha
     if course is None or not course.is_approved:
         return
 
-    if course.tuition_fee is not None or structured.get('tuition'):
+    if course.tuition_fee is not None or course.total_program_fee is not None or course.semester_tuition_fee is not None or structured.get('tuition'):
         t_info = structured.get('tuition') or {}
+        inferred_fee_type = t_info.get('fee_type') or (
+            'total' if (course.total_program_fee is not None and course.tuition_fee is None)
+            else ('per_semester' if (course.semester_tuition_fee is not None and course.tuition_fee is None)
+            else ('first_year' if course.tuition_fee_period == 'first year'
+            else ('annual' if course.tuition_fee is not None else 'unspecified')))
+        )
         TuitionFee.objects.update_or_create(
             course=course,
             applicant_category='International',
-            fee_type=t_info.get('fee_type') or 'annual',
+            fee_type=inferred_fee_type,
             defaults={
                 'currency': course.currency or t_info.get('currency', ''),
                 'annual_fee': course.tuition_fee if course.tuition_fee is not None else t_info.get('annual_fee'),
-                'total_program_fee': course.total_program_fee,
+                'total_program_fee': course.total_program_fee if course.total_program_fee is not None else t_info.get('total_program_fee'),
                 'additional_fees': course.additional_mandatory_fees,
                 'fee_unit': course.tuition_fee_period or t_info.get('fee_unit') or '',
                 'academic_year': course.tuition_academic_year or t_info.get('academic_year', ''),
@@ -2562,6 +2761,11 @@ def _create_or_apply_field_changes(
             new_course.full_clean()
             new_course.save()
 
+            draft_kwargs = {
+                k: extracted[k]
+                for k in FACTUAL_COMPARE_FIELDS
+                if k in extracted and hasattr(CourseSyncDraft, k)
+            }
             CourseSyncDraft.objects.create(
                 university=university,
                 sync_run=sync_run,
@@ -2569,7 +2773,7 @@ def _create_or_apply_field_changes(
                 draft_type=CourseSyncDraft.TYPE_NEW_PROGRAM,
                 status=CourseSyncDraft.STATUS_APPROVED if should_publish else CourseSyncDraft.STATUS_PENDING,
                 extraction_warnings='\n'.join(all_warnings),
-                **{k: extracted[k] for k in FACTUAL_COMPARE_FIELDS if k in extracted},
+                **draft_kwargs,
             )
             _sync_normalized_course_records(university, new_course, extracted, res=res)
             return SourceCheckLog.OUTCOME_DRAFT_CREATED, new_course, 0, 0
@@ -2594,12 +2798,18 @@ def _create_or_apply_field_changes(
                 if pending_draft.diff_summary == diff_text:
                     return SourceCheckLog.OUTCOME_DUPLICATE, existing_course, 0, 0
                 for f in FACTUAL_COMPARE_FIELDS:
-                    setattr(pending_draft, f, extracted[f])
+                    if hasattr(pending_draft, f) and f in extracted:
+                        setattr(pending_draft, f, extracted[f])
                 pending_draft.sync_run = sync_run
                 pending_draft.diff_summary = diff_text
                 pending_draft.extraction_warnings = '\n'.join(warnings)
                 pending_draft.save()
                 return SourceCheckLog.OUTCOME_UPDATE_PROPOSED, existing_course, 0, len(diffs)
+            draft_kwargs = {
+                k: extracted[k]
+                for k in FACTUAL_COMPARE_FIELDS
+                if k in extracted and hasattr(CourseSyncDraft, k)
+            }
             CourseSyncDraft.objects.create(
                 university=university,
                 sync_run=sync_run,
@@ -2608,7 +2818,7 @@ def _create_or_apply_field_changes(
                 status=CourseSyncDraft.STATUS_PENDING,
                 diff_summary=diff_text,
                 extraction_warnings='\n'.join(warnings),
-                **{k: extracted[k] for k in FACTUAL_COMPARE_FIELDS},
+                **draft_kwargs,
             )
             return SourceCheckLog.OUTCOME_UPDATE_PROPOSED, existing_course, 0, len(diffs)
 
@@ -2624,6 +2834,8 @@ def _create_or_apply_field_changes(
             if new_val is None or new_val == '':
                 continue
             if field_name == 'moi_policy' and new_val == Course.MOI_UNAVAILABLE:
+                continue
+            if field_name == 'teaching_language' and new_val == Course.TEACHING_LANG_UNKNOWN:
                 continue
             old_val = getattr(existing_course, field_name)
             if old_val == new_val:
@@ -2721,9 +2933,15 @@ def _create_or_apply_field_changes(
                 pending_draft.diff_summary = diff_text
                 pending_draft.extraction_warnings = '\n'.join(warnings)
                 for f in FACTUAL_COMPARE_FIELDS:
-                    setattr(pending_draft, f, extracted[f])
+                    if hasattr(pending_draft, f) and f in extracted:
+                        setattr(pending_draft, f, extracted[f])
                 pending_draft.save()
             else:
+                draft_kwargs = {
+                    k: extracted[k]
+                    for k in FACTUAL_COMPARE_FIELDS
+                    if k in extracted and hasattr(CourseSyncDraft, k)
+                }
                 CourseSyncDraft.objects.create(
                     university=university,
                     sync_run=sync_run,
@@ -2732,7 +2950,7 @@ def _create_or_apply_field_changes(
                     status=CourseSyncDraft.STATUS_PENDING,
                     diff_summary=diff_text,
                     extraction_warnings='\n'.join(warnings),
-                    **{k: extracted[k] for k in FACTUAL_COMPARE_FIELDS},
+                    **draft_kwargs,
                 )
 
         if pending_proposals > 0:
@@ -3438,6 +3656,8 @@ def approve_sync_drafts(drafts_queryset, reviewer):
             old_snapshot = {f: getattr(course, f) for f in FACTUAL_COMPARE_FIELDS} if course.pk else {}
 
             for field in FACTUAL_COMPARE_FIELDS:
+                if not hasattr(draft, field):
+                    continue
                 val = getattr(draft, field)
                 if val is not None and val != '':
                     setattr(course, field, val)

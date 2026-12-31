@@ -1063,13 +1063,18 @@ async function renderCourse() {
   const annualFeeText = c.tuition_fee
     ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.tuition_fee)}${c.tuition_fee_period ? ' (' + escapeHtml(c.tuition_fee_period) + ')' : ''}${c.tuition_academic_year ? ' · Academic Year ' + escapeHtml(c.tuition_academic_year) : ''}`
     : '';
+  const semesterFeeText = c.semester_tuition_fee
+    ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.semester_tuition_fee)} (per semester)${c.tuition_academic_year ? ' · Academic Year ' + escapeHtml(c.tuition_academic_year) : ''}`
+    : '';
   const totalFeeText = c.total_program_fee
-    ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.total_program_fee)}`
+    ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.total_program_fee)} (total program)`
     : '';
   const mandatoryFeesText = c.additional_mandatory_fees ? escapeHtml(c.additional_mandatory_fees) : '';
+  const appFeeText = c.application_fee ? escapeHtml(c.application_fee) : '';
+  const depositText = c.initial_deposit ? escapeHtml(c.initial_deposit) : '';
 
-  const tuitionUrl = safeHttpUrl(c.tuition_source_url || (annualFeeText ? c.official_source_url : ''));
-  const tuitionLinkHtml = tuitionUrl && (annualFeeText || totalFeeText || mandatoryFeesText)
+  const tuitionUrl = safeHttpUrl(c.tuition_source_url || ((annualFeeText || semesterFeeText || totalFeeText) ? c.official_source_url : ''));
+  const tuitionLinkHtml = tuitionUrl && (annualFeeText || semesterFeeText || totalFeeText || mandatoryFeesText)
     ? `<a href="${escapeHtml(tuitionUrl)}" target="_blank" rel="noopener noreferrer">Official Tuition Fee Page ↗</a>`
     : '';
 
@@ -1195,6 +1200,7 @@ async function renderCourse() {
 
   const overviewSection = courseSectionHtml('1. Course Overview, Department & Campus', [
     infoBoxHtml('Degree level', escapeHtml(c.degree_label || levelText())),
+    infoBoxHtml('Teaching language', escapeHtml(c.teaching_language || 'Unknown')),
     infoBoxHtml('Official course code', c.program_code ? escapeHtml(c.program_code) : ''),
     infoBoxHtml('Faculty / Department', c.faculty_department ? escapeHtml(c.faculty_department) : ''),
     infoBoxHtml('Campus location', escapeHtml(c.campus || currentUni.location || '')),
@@ -1204,7 +1210,10 @@ async function renderCourse() {
 
   const tuitionSection = courseSectionHtml('2. International Tuition Fee', [
     infoBoxHtml('International student tuition fee', annualFeeText),
+    infoBoxHtml('Semester tuition fee', semesterFeeText),
     infoBoxHtml('Total program fee (separate)', totalFeeText),
+    infoBoxHtml('Application fee', appFeeText),
+    infoBoxHtml('Initial deposit', depositText),
     infoBoxHtml('Additional mandatory fees', mandatoryFeesText),
     infoBoxHtml('Official fee source', tuitionLinkHtml)
   ]);

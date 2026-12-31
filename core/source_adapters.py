@@ -150,7 +150,7 @@ class SouthKoreaUniversityAdapter(BaseSourceAdapter):
         # Preserve authentic Korean vs English medium distinction without guessing
         has_explicit_english_track = bool(
             re.search(
-                r'\b(?:english[\s-]taught|100%\s*english|english\s+track|medium\s+of\s+instruction\s*:\s*english|taught\s+entirely\s+in\s+english)\b|영어트랙|영어강의\s*100%',
+                r'\b(?:english[\s-]taught|100%\s*english|english\s+track|medium\s+of\s+instruction\s*:\s*english|taught\s+entirely\s+in\s+english|english\s*(?:and|&|/)\s*korean\s+tracks?)\b|영어트랙|영어강의\s*100%',
                 body,
                 re.I,
             )
@@ -161,7 +161,7 @@ class SouthKoreaUniversityAdapter(BaseSourceAdapter):
         elif has_korean_track and not has_explicit_english_track:
             extracted['teaching_language'] = 'Korean'
         elif has_korean_track and has_explicit_english_track:
-            extracted['teaching_language'] = 'English / Korean (Track-dependent)'
+            extracted['teaching_language'] = 'English and Korean'
 
         # Extract per-semester KRW tuition without assuming annual
         if extracted.get('tuition_fee') is None:
@@ -172,9 +172,10 @@ class SouthKoreaUniversityAdapter(BaseSourceAdapter):
             )
             if m_krw:
                 try:
-                    amt = Decimal(m_krw.group(1).replace(',', ''))
+                    amt = Decimal(m_krw.group(1).replace(',', '')).quantize(Decimal('0.01'))
                     if Decimal('500000') <= amt <= Decimal('40000000'):
-                        extracted['tuition_fee'] = amt.quantize(Decimal('0.01'))
+                        extracted['semester_tuition_fee'] = amt
+                        extracted['tuition_fee'] = amt
                         extracted['currency'] = 'KRW'
                         extracted['tuition_fee_period'] = 'per semester'
                 except InvalidOperation:
@@ -663,7 +664,11 @@ def generate_full_database_quality_audit():
         m_cnt = courses.filter(degree_level=Course.DEGREE_MASTERS).count()
         total_c = courses.count()
 
-        missing_tuition = courses.filter(tuition_fee__isnull=True, total_program_fee__isnull=True).count()
+        missing_tuition = courses.filter(
+            tuition_fee__isnull=True,
+            total_program_fee__isnull=True,
+            semester_tuition_fee__isnull=True,
+        ).count()
         missing_eng = courses.filter(min_ielts_overall__isnull=True, min_pte_overall__isnull=True).count()
         with_acad_ids = set(
             AcademicRequirement.objects.filter(
@@ -687,10 +692,34 @@ def generate_full_database_quality_audit():
             ).values_list('course_id', flat=True)
         )
         bd_direct_ids = set(
-            courses.filter(Q(min_hsc_gpa__isnull=False) | Q(min_bachelor_cgpa__isnull=False))
-            .values_list('id', flat=True)
+            courses.filter(
+                Q(min_ssc_gpa__isnull=False)
+                | Q(min_hsc_gpa__isnull=False)
+                | Q(min_bachelor_cgpa__isnull=False)
+            ).values_list('id', flat=True)
         )
-        bd_covered_cnt = len(bd_rule_course_ids | bd_direct_ids)
+        explicit_bd_ids = bd_rule_course_ids | bd_direct_ids
+        equiv_rule_ids = set(
+            AcademicRequirement.objects.filter(
+                course__university__country=c,
+                course__is_active=True,
+                course__is_approved=True,
+                course__is_duplicate_merged=False,
+            )
+            .filter(~Q(equivalent_grade='') | (Q(minimum_gpa__isnull=False) & Q(maximum_gpa_scale__isnull=False)))
+            .values_list('course_id', flat=True)
+        ) | set(courses.exclude(grading_scale='').values_list('id', flat=True))
+        equiv_only_ids = equiv_rule_ids - explicit_bd_ids
+        generic_acad_ids = (
+            with_acad_ids
+            | set(
+                courses.filter(~Q(academic_background_requirements='') | Q(min_gpa_cgpa__isnull=False)).values_list('id', flat=True)
+            )
+        ) - explicit_bd_ids - equiv_only_ids
+
+        bd_covered_cnt = len(explicit_bd_ids)
+        official_equivalency_cnt = len(equiv_only_ids)
+        generic_academic_cnt = len(generic_acad_ids)
         missing_bd = max(0, total_c - bd_covered_cnt)
         missing_intakes = courses.filter(intake='').count()
         missing_campus_courses = courses.filter(campus='', university_id__in=missing_campus_uni_ids).count()
@@ -753,6 +782,9 @@ def generate_full_database_quality_audit():
             'missing_english': missing_eng,
             'missing_academic': missing_academic,
             'bd_rules_covered': bd_covered_cnt,
+            'explicit_bd_specific': bd_covered_cnt,
+            'official_equivalency_rules': official_equivalency_cnt,
+            'generic_academic_requirements': generic_academic_cnt,
             'missing_bangladesh_requirements': missing_bd,
             'missing_intakes': missing_intakes,
             'missing_campus_courses': missing_campus_courses,

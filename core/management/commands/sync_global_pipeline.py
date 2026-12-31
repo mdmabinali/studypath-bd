@@ -17,11 +17,13 @@ class Command(BaseCommand):
             '--mode',
             type=str,
             default='full',
-            choices=['discover', 'recover', 'batch', 'full', 'resume', 'retry-failed', 'pause', 'stop', 'reconcile'],
+            choices=['discover', 'recover', 'batch', 'batch-all', 'full', 'resume', 'retry-failed', 'pause', 'stop', 'reconcile'],
             help='Pipeline operation mode.',
         )
         parser.add_argument('--country', type=str, default='', help='Optional country slug or name.')
         parser.add_argument('--max-tasks', type=int, default=20, help='Maximum CrawlQueueTask items per batch.')
+        parser.add_argument('--max-batches', type=int, default=30, help='Maximum batches when running batch-all mode.')
+        parser.add_argument('--max-seconds', type=int, default=0, help='Optional time budget in seconds for batch-all mode (0 = unlimited).')
         parser.add_argument('--max-pages', type=int, default=12, help='Maximum pages per university discovery sync.')
         parser.add_argument('--max-courses', type=int, default=8, help='Maximum course detail pages per university.')
         parser.add_argument('--resolve-limit', type=int, default=50, help='Max domain/directory resolutions per country.')
@@ -92,3 +94,16 @@ class Command(BaseCommand):
             )
             cleanups = GlobalAutomationPipeline.run_post_batch_verification_and_reconciliation()
             self.stdout.write(self.style.SUCCESS(f'Batch result: {stats} | Verification/Cleanup: {cleanups}'))
+        elif mode == 'batch-all':
+            max_sec = options['max_seconds'] if options['max_seconds'] > 0 else None
+            stats = GlobalAutomationPipeline.process_all_permitted_queue(
+                country=target_country,
+                batch_size=max(1, options['max_tasks']),
+                max_batches=max(1, options['max_batches']),
+                max_seconds=max_sec,
+                max_pages=max(1, options['max_pages']),
+                max_courses=max(1, options['max_courses']),
+                auto_publish=not options['no_auto_publish'],
+            )
+            cleanups = GlobalAutomationPipeline.run_post_batch_verification_and_reconciliation()
+            self.stdout.write(self.style.SUCCESS(f'Batch-All result: {stats} | Verification/Cleanup: {cleanups}'))

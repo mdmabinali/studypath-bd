@@ -98,6 +98,7 @@ WSGI_APPLICATION = 'studypath_project.wsgi.application'
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
 DATABASE_URL = os.environ.get('DATABASE_URL') or os.environ.get('POSTGRES_URL')
+CUSTOM_SQLITE_PATH = os.environ.get('DJANGO_SQLITE_PATH', '').strip()
 if DATABASE_URL:
     DATABASES = {
         'default': dj_database_url.parse(
@@ -107,14 +108,23 @@ if DATABASE_URL:
             ssl_require=True,
         )
     }
+    STUDYPATH_ENV_LABEL = 'production-postgres'
 else:
+    sqlite_target = (
+        Path('/tmp/studypath_db.sqlite3')
+        if IS_VERCEL
+        else (Path(CUSTOM_SQLITE_PATH).resolve() if CUSTOM_SQLITE_PATH else (BASE_DIR / 'db.sqlite3'))
+    )
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': Path('/tmp/studypath_db.sqlite3') if IS_VERCEL else (BASE_DIR / 'db.sqlite3'),
+            'NAME': sqlite_target,
             'OPTIONS': {'timeout': 30},
         }
     }
+    STUDYPATH_ENV_LABEL = (
+        'staging-sqlite' if 'staging' in sqlite_target.name.lower() else 'local-sqlite'
+    )
 
 
 # Password validation

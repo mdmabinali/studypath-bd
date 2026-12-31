@@ -656,10 +656,15 @@ class CourseAdmin(admin.ModelAdmin):
         failed_queue = CrawlQueueTask.objects.filter(status=CrawlQueueTask.STATUS_FAILED).count()
         total_queue = pending_queue + completed_queue + running_queue + blocked_queue + failed_queue
         total_courses_cnt = active_courses.count()
+        from django.conf import settings as dj_settings
         bd_covered_total = sum(r['bd_rules_covered'] for r in country_rows)
+        equiv_total = sum(r.get('official_equivalency_rules', 0) for r in country_rows)
+        generic_acad_total = sum(r.get('generic_academic_requirements', 0) for r in country_rows)
         missing_tuition_total = sum(r['missing_tuition'] for r in country_rows)
         missing_english_total = sum(r['missing_english'] for r in country_rows)
         summary = {
+            'env_label': getattr(dj_settings, 'STUDYPATH_ENV_LABEL', 'local-sqlite'),
+            'db_name': str(dj_settings.DATABASES['default'].get('NAME', '')),
             'total_universities': sum(r['active_universities'] for r in country_rows),
             'verified_universities': sum(r['total_recognized'] for r in country_rows),
             'verified_domains': sum(r['verified_domains'] for r in country_rows),
@@ -675,6 +680,8 @@ class CourseAdmin(admin.ModelAdmin):
             'missing_ielts': active_courses.filter(min_ielts_overall__isnull=True).count(),
             'missing_pte': active_courses.filter(min_pte_overall__isnull=True).count(),
             'bd_rules_covered': bd_covered_total,
+            'official_equivalency_rules': equiv_total,
+            'generic_academic_requirements': generic_acad_total,
             'missing_bangladesh': sum(r['missing_bangladesh_requirements'] for r in country_rows),
             'missing_intakes': sum(r['missing_intakes'] for r in country_rows),
             'missing_sources': sum(r['missing_source_urls'] for r in country_rows),

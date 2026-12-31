@@ -7,7 +7,7 @@
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:18px;">
     <div>
       <h1 style="margin:0;">StudyPath BD — Autonomous Data Quality &amp; Sync Dashboard</h1>
-      <small style="color:#666;">Engine State: <strong>{{ summary.sync_control_state|upper }}</strong>{% if summary.checkpoint_notes %} · {{ summary.checkpoint_notes }}{% endif %}{% if summary.last_checkpoint %} · Last Checkpoint: {{ summary.last_checkpoint.finished_at|date:"Y-m-d H:i" }}{% endif %}</small>
+      <small style="color:#666;">Environment: <strong>{{ summary.env_label|upper }}</strong> · Engine State: <strong>{{ summary.sync_control_state|upper }}</strong>{% if summary.checkpoint_notes %} · {{ summary.checkpoint_notes }}{% endif %}{% if summary.last_checkpoint %} · Last Checkpoint: {{ summary.last_checkpoint.finished_at|date:"Y-m-d H:i" }}{% endif %}</small>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <a class="button" href="{% url 'admin:core_course_export_missing_xlsx' %}">Export Missing Data (.xlsx)</a>
@@ -24,7 +24,7 @@
     <div class="module" style="padding:12px;"><strong>Universities</strong><div style="font-size:22px;font-weight:700;">{{ summary.total_universities }}</div><small>Verified Domains: {{ summary.verified_domains }} · No Courses: {{ summary.unis_without_courses }}</small></div>
     <div class="module" style="padding:12px;"><strong>Logos &amp; QS Ranked</strong><div style="font-size:22px;font-weight:700;">{{ summary.verified_logos }} / {{ summary.qs_ranked }}</div><small>Missing Logos: {{ summary.missing_logos }}</small></div>
     <div class="module" style="padding:12px;"><strong>Active Courses</strong><div style="font-size:22px;font-weight:700;">{{ summary.total_courses }}</div><small>Fees OK: {{ summary.tuition_covered }} · Missing: {{ summary.missing_tuition }}</small></div>
-    <div class="module" style="padding:12px;"><strong>English &amp; BD Rules</strong><div style="font-size:22px;font-weight:700;">{{ summary.english_covered }} / {{ summary.bd_rules_covered }}</div><small>Missing IELTS: {{ summary.missing_ielts }} · PTE: {{ summary.missing_pte }} · BD: {{ summary.missing_bangladesh }}</small></div>
+    <div class="module" style="padding:12px;"><strong>English &amp; BD Rules</strong><div style="font-size:20px;font-weight:700;">{{ summary.english_covered }} / {{ summary.bd_rules_covered }}</div><small>Equiv: {{ summary.official_equivalency_rules }} · Generic: {{ summary.generic_academic_requirements }} · Miss BD: {{ summary.missing_bangladesh }}</small></div>
     <div class="module" style="padding:12px;"><strong>Queue Progress</strong><div style="font-size:20px;font-weight:700;">{{ summary.completed_tasks }} / {{ summary.total_tasks }} Done</div><small>Running: {{ summary.running_tasks }} · Pending: {{ summary.pending_queue_tasks }} · Est: {{ summary.est_remaining_minutes }}m</small></div>
     <div class="module" style="padding:12px;"><strong>Drafts vs Unapproved</strong><div style="font-size:22px;font-weight:700;">{{ summary.pending_drafts }} / {{ summary.unapproved_courses }}</div><small>Global Pending Drafts vs Unapproved Courses</small></div>
     <div class="module" style="padding:12px;"><strong>Queue / Site Health</strong><div style="font-size:20px;font-weight:700;">Blocked {{ summary.blocked_tasks }} / Failed {{ summary.failed_tasks }}</div><small>Site Blocks: {{ summary.restricted_websites }} · Failures: {{ summary.failed_websites }} · Dups: {{ summary.duplicate_records }}</small></div>

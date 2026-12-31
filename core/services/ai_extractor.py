@@ -207,6 +207,7 @@ class AiAssistedExtractor:
         intake, duration, faculty, and scholarship records strictly from verified text.
         """
         text = normalize_korean_academic_text(unescape(full_text or ''))
+        detected_lang, lang_evidence = verify_teaching_language_from_text(text)
         result = {
             'source_url': source_url,
             'tuition': None,
@@ -218,6 +219,9 @@ class AiAssistedExtractor:
             'faculty_department': '',
             'degree_type': '',
             'subject_area': '',
+            'teaching_language': detected_lang,
+            'teaching_language_evidence': lang_evidence,
+            'initial_deposit': '',
         }
         if not text:
             return result
@@ -266,8 +270,7 @@ class AiAssistedExtractor:
             ),
         ]
         for fee_type, unit, pat in fee_patterns:
-            m = re.search(pat, text, re.I)
-            if m:
+            for m in re.finditer(pat, text, re.I):
                 groups = m.groups()
                 if fee_type in ('annual', 'heading_intl'):
                     yr, cur, amt = groups
@@ -277,37 +280,62 @@ class AiAssistedExtractor:
                     amount_dec = Decimal(amt.replace(',', '')).quantize(Decimal('0.01'))
                 except InvalidOperation:
                     amount_dec = None
-                if amount_dec and amount_dec > 0:
-                    cur_norm = (cur or '').strip().upper()
-                    if cur_norm == '£':
-                        cur_norm = 'GBP'
-                    elif cur_norm == 'RM':
-                        cur_norm = 'MYR'
-                    elif cur_norm == 'A$':
-                        cur_norm = 'AUD'
-                    elif cur_norm == 'CA$':
-                        cur_norm = 'CAD'
-                    elif cur_norm == 'NZ$':
-                        cur_norm = 'NZD'
-                    elif cur_norm == '₩':
-                        cur_norm = 'KRW'
-                    elif cur_norm in ('$', ''):
-                        cur_norm = _infer_currency_by_url(source_url) or ('USD' if cur == '$' else '')
-                    normalized_fee_type = (
-                        'per_semester' if (fee_type == 'heading_intl' and unit == 'per semester')
-                        else ('annual' if fee_type == 'heading_intl' else fee_type)
-                    )
+                if not amount_dec or amount_dec <= 0:
+                    continue
+                cur_norm = (cur or '').strip().upper()
+                if cur_norm == '£':
+                    cur_norm = 'GBP'
+                elif cur_norm == 'RM':
+                    cur_norm = 'MYR'
+                elif cur_norm == 'A$':
+                    cur_norm = 'AUD'
+                elif cur_norm == 'CA$':
+                    cur_norm = 'CAD'
+                elif cur_norm == 'NZ$':
+                    cur_norm = 'NZD'
+                elif cur_norm == '₩':
+                    cur_norm = 'KRW'
+                elif cur_norm in ('$', ''):
+                    cur_norm = _infer_currency_by_url(source_url) or ('USD' if cur == '$' else '')
+
+                ctx_check = classify_tuition_match_context(
+                    text, m.start(), m.end(), amount_dec, cur_norm, candidate_type=fee_type, candidate_unit=unit
+                )
+                if ctx_check.get('is_deposit') and not result.get('initial_deposit'):
+                    result['initial_deposit'] = f'{cur_norm} {amount_dec}'.strip()[:120]
+                if not ctx_check.get('accepted'):
+                    continue
+
+                resolved_type = ctx_check['fee_type']
+                resolved_unit = ctx_check['fee_unit']
+                if resolved_type == 'unspecified':
+                    # Never fabricate an annual label when official fee period is missing
                     result['tuition'] = {
-                        'fee_type': normalized_fee_type,
-                        'fee_unit': unit,
+                        'fee_type': 'unspecified',
+                        'fee_unit': '',
                         'currency': cur_norm,
-                        'annual_fee': amount_dec if normalized_fee_type == 'annual' else None,
+                        'annual_fee': None,
                         'total_program_fee': None,
+                        'semester_tuition_fee': None,
                         'raw_amount': amount_dec,
                         'academic_year': yr or '',
                         'supporting_text': m.group(0).strip()[:500],
                     }
                     break
+                result['tuition'] = {
+                    'fee_type': resolved_type,
+                    'fee_unit': resolved_unit,
+                    'currency': cur_norm,
+                    'annual_fee': amount_dec if resolved_type in ('annual', 'first_year') else None,
+                    'total_program_fee': amount_dec if resolved_type == 'total' else None,
+                    'semester_tuition_fee': amount_dec if resolved_type == 'per_semester' else None,
+                    'raw_amount': amount_dec,
+                    'academic_year': yr or '',
+                    'supporting_text': m.group(0).strip()[:500],
+                }
+                break
+            if result.get('tuition'):
+                break
 
         # 3. English Requirements (IELTS Academic & PTE Academic separated)
         m_ielts = re.search(
@@ -401,10 +429,12 @@ class AiAssistedExtractor:
         from core.services.subject_matcher import _extract_candidate_subjects_from_text
 
         m_bd = re.search(
-            r'(?:Bangladesh|HSC|Higher Secondary Certificate)[^\n.]{0,220}',
+            r'(?:Bangladesh|HSC|Higher Secondary Certificate|SSC)[^\n.]{0,220}',
             text,
             re.I,
         )
+        if m_bd and not re.search(r'(?:gpa|cgpa|hsc|ssc|division|%|honours|bachelor|equivalent|year|grade)', m_bd.group(0), re.I):
+            m_bd = None
         m_cgpa = re.search(
             r'(?:minimum\s+)?(?:GPA|CGPA)\s*(?:of|:)?\s*([0-5](?:\.[0-9]{1,2})?)(?:\s*(?:out\s*of|/)\s*([0-9](?:\.[0-9]{1,2})?))?',
             text,
@@ -417,7 +447,7 @@ class AiAssistedExtractor:
             re.I,
         ):
             raw_win = re.sub(r'\s+', ' ', text[m_ep.start():m_ep.start() + 700]).strip()
-            if re.search(r'book an open day|meet us join us|how to apply\s*book', raw_win[:200], re.I):
+            if re.search(r'book an open day|meet us join us|how to apply\s*book|discontinue programmes|entry requirements,\s*or fees', raw_win[:260], re.I):
                 continue
             score = 0
             if re.search(r'\b(honours|2:1|2:2|first[\s-]class|upper second|bachelor|cgpa|gpa|degree|equivalent)\b', raw_win, re.I):
@@ -561,3 +591,138 @@ class AiAssistedExtractor:
             result['application_fee'] = m_appfee.group(0).strip()[:120]
 
         return result
+
+
+def verify_teaching_language_from_text(text):
+    """
+    Determine verified teaching language strictly from explicit evidence in official source text.
+    Never infers English just from an English webpage or Korean just from Hangul titles.
+    Returns (language_label, evidence_excerpt).
+    """
+    raw = normalize_korean_academic_text(unescape(text or ''))
+    if not raw:
+        return 'Unknown', ''
+
+    m_bilingual = re.search(
+        r'\b(?:english\s*(?:and|&|/)\s*korean|korean\s*(?:and|&|/)\s*english|bilingual\s+(?:english|korean)|track[- ]dependent)\b'
+        r'|영어\s*[/·&]\s*한국어',
+        raw,
+        re.I,
+    )
+    m_eng = re.search(
+        r'\b(?:taught\s+(?:entirely\s+|100%\s+|wholly\s+)?in\s+english|english[\s-]+taught(?:\s+(?:program|programme|course|degree|track))?|'
+        r'english[\s-]+medium|medium\s+of\s+instruction\s*(?:is|:)\s*english|instruction\s+language\s*(?:is|:)\s*english|'
+        r'language\s+of\s+instruction\s*(?:is|:)\s*english|100%\s*english(?:\s+track)?|english\s+track)\b'
+        r'|영어트랙|영어강의\s*100%|영어로\s*진행|영어\s*전용\s*트랙',
+        raw,
+        re.I,
+    )
+    m_kor = re.search(
+        r'\b(?:taught\s+(?:entirely\s+|100%\s+|wholly\s+)?in\s+korean|korean[\s-]+taught(?:\s+(?:program|programme|course|degree|track))?|'
+        r'medium\s+of\s+instruction\s*(?:is|:)\s*korean|language\s+of\s+instruction\s*(?:is|:)\s*korean|korean\s+track)\b'
+        r'|한국어트랙|한국어\s*강의|한국어\s*과정|한국어로\s*진행|국문\s*트랙',
+        raw,
+        re.I,
+    )
+    m_other = re.search(
+        r'\b(?:taught\s+(?:entirely\s+)?in\s+(?:malay|bahasa\s+melayu|french|german|japanese|chinese|mandarin|arabic|spanish)|'
+        r'medium\s+of\s+instruction\s*(?:is|:)\s*(?:malay|bahasa|french|german|japanese|mandarin))\b',
+        raw,
+        re.I,
+    )
+
+    if m_bilingual or (m_eng and m_kor):
+        ev = (m_bilingual.group(0) if m_bilingual else f'{m_eng.group(0)} / {m_kor.group(0)}').strip()[:240]
+        return 'English and Korean', ev
+    if m_eng:
+        return 'English', m_eng.group(0).strip()[:240]
+    if m_kor:
+        return 'Korean', m_kor.group(0).strip()[:240]
+    if m_other:
+        return 'Other', m_other.group(0).strip()[:240]
+    return 'Unknown', ''
+
+
+def classify_tuition_match_context(text, start_idx, end_idx, amount_dec, currency_code, candidate_type='', candidate_unit=''):
+    """
+    Validate fee match context against deposits, domestic fees, per-credit rates,
+    total indicative program fees, and unrealistic annual fee bounds.
+    Returns dict with keys: accepted, is_deposit, is_domestic, fee_type, fee_unit, reason.
+    """
+    before = (text[max(0, start_idx - 160):start_idx] or '').lower()
+    after = (text[end_idx:min(len(text), end_idx + 110)] or '').lower()
+    matched = (text[start_idx:end_idx] or '').lower()
+    window = f'{before} {matched} {after}'
+
+    # 1. Deposit / application fee guard (e.g. Birmingham "will need to pay a £3,000 deposit")
+    if re.search(r'\b(?:initial\s+deposit|tuition\s+deposit|acceptance\s+deposit|pay\s+a\s+[^\n]{0,20}\bdeposit|deposit\s+within|seat\s+reservation)\b', window, re.I) or (
+        'deposit' in after[:45] or 'deposit' in before[-45:]
+    ):
+        return {'accepted': False, 'is_deposit': True, 'is_domestic': False, 'fee_type': 'deposit', 'fee_unit': '', 'reason': 'Deposit amount, not tuition'}
+
+    if re.search(r'\bapplication\s+fee\b', before[-50:] + ' ' + after[:40], re.I):
+        return {'accepted': False, 'is_deposit': False, 'is_domestic': False, 'fee_type': 'application_fee', 'fee_unit': '', 'reason': 'Application fee, not tuition'}
+
+    # 2. Domestic / UK-Ireland / Home fee guard (e.g. Murdoch "(domestic)" right before figure)
+    dom_pos = -1
+    for m_dom in re.finditer(r'\b(?:domestic|home\s+students?|uk\s*/\s*ireland|local\s+students?|commonwealth\s+supported|citizens?|내국인)\b', before, re.I):
+        dom_pos = m_dom.end()
+    intl_pos = -1
+    for m_intl in re.finditer(r'\b(?:international|overseas|foreign\s+students?|non-eu|외국인)\b', before, re.I):
+        intl_pos = m_intl.end()
+    if dom_pos > intl_pos and dom_pos > max(0, len(before) - 110):
+        return {'accepted': False, 'is_deposit': False, 'is_domestic': True, 'fee_type': 'domestic', 'fee_unit': '', 'reason': 'Domestic fee context'}
+
+    # 3. Per-credit / per-30-credits guard (e.g. Manchester MLA "£4750 per 30 credits studied")
+    if re.search(r'\b(?:per\s+(?:\d+\s+)?credits?(?:\s+studied|\s+hours?)?|per\s+unit)\b|학점당', after[:55] + ' ' + matched, re.I):
+        return {'accepted': True, 'is_deposit': False, 'is_domestic': False, 'fee_type': 'per_credit', 'fee_unit': 'per credit', 'reason': ''}
+
+    # 4. Total program fee vs semester vs first-year vs annual fee classification
+    near_cue = f'{before[-90:]} {after[:65]}'
+    is_total_cue = bool(
+        re.search(
+            r'\b(?:total\s+(?:indicative\s+)?(?:course|program(?:me)?|tuition)?\s*fee|entire\s+course|full\s+course\s+fee|total\s+cost)\b',
+            near_cue,
+            re.I,
+        )
+    )
+    is_semester_cue = bool(
+        re.search(r'\b(?:per\s+semester|each\s+semester|/\s*semester|one\s+semester)\b|학기당|학기', near_cue, re.I)
+    )
+    is_first_yr_cue = bool(re.search(r'\bfirst\s+year(?:\s+fee)?\b', near_cue, re.I))
+    is_annual_cue = bool(
+        re.search(r'\b(?:per\s+year|per\s+annum|annual(?:ly)?|p\.a\.|each\s+year|one\s+year\s+only|full[- ]time\s+fee\s+per\s+year)\b', near_cue, re.I)
+    )
+
+    if is_total_cue and not is_annual_cue:
+        return {'accepted': True, 'is_deposit': False, 'is_domestic': False, 'fee_type': 'total', 'fee_unit': 'total program', 'reason': ''}
+    if is_semester_cue:
+        return {'accepted': True, 'is_deposit': False, 'is_domestic': False, 'fee_type': 'per_semester', 'fee_unit': 'per semester', 'reason': ''}
+    if is_first_yr_cue:
+        return {'accepted': True, 'is_deposit': False, 'is_domestic': False, 'fee_type': 'first_year', 'fee_unit': 'first year', 'reason': ''}
+
+    # Sanity bound for AUD/GBP/CAD/NZD/USD annual tuition (> 115,000 is almost always total multi-year or total indicative)
+    cur = (currency_code or '').upper()
+    if cur in ('AUD', 'GBP', 'CAD', 'NZD', 'USD') and amount_dec is not None:
+        if amount_dec > Decimal('115000.00'):
+            if is_total_cue or 'total' in window or 'entire' in window:
+                return {'accepted': True, 'is_deposit': False, 'is_domestic': False, 'fee_type': 'total', 'fee_unit': 'total program', 'reason': 'High multi-year amount classified as total fee'}
+            return {'accepted': False, 'is_deposit': False, 'is_domestic': False, 'fee_type': 'uncertain', 'fee_unit': '', 'reason': f'Suspicious high amount ({cur} {amount_dec}) without clear fee period'}
+        if amount_dec < Decimal('2000.00'):
+            return {'accepted': False, 'is_deposit': False, 'is_domestic': False, 'fee_type': 'uncertain', 'fee_unit': '', 'reason': f'Suspiciously low amount ({cur} {amount_dec})'}
+
+    if is_annual_cue or candidate_type == 'annual':
+        return {'accepted': True, 'is_deposit': False, 'is_domestic': False, 'fee_type': 'annual', 'fee_unit': 'per year', 'reason': ''}
+
+    # Unspecified period (e.g. Universiti Malaya "International\nRM 99,100" with no per-year marker) -> NEVER invent 'annual'
+    if candidate_unit in ('per year', 'per semester', 'first year', 'total program', 'per credit'):
+        mapped = {
+            'per year': 'annual',
+            'per semester': 'per_semester',
+            'first year': 'first_year',
+            'total program': 'total',
+            'per credit': 'per_credit',
+        }[candidate_unit]
+        return {'accepted': True, 'is_deposit': False, 'is_domestic': False, 'fee_type': mapped, 'fee_unit': candidate_unit, 'reason': ''}
+
+    return {'accepted': True, 'is_deposit': False, 'is_domestic': False, 'fee_type': 'unspecified', 'fee_unit': '', 'reason': ''}

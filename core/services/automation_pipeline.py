@@ -45,7 +45,7 @@ class MissingDataRecoveryService:
             uni_qs = uni_qs.filter(country=country)
 
         created = 0
-        # 1. Universities missing logos or local logo verification (even if logo_url is already saved remotely)
+        # 1. Universities missing logos or local logo verification (bounded, finite deduplication)
         logo_targets = (
             uni_qs.exclude(official_website='')
             .filter(
@@ -55,16 +55,25 @@ class MissingDataRecoveryService:
             .order_by(F('qs_ranking').asc(nulls_last=True), 'id')
         )
         for u in logo_targets[:250]:
-            _, is_new = CrawlQueueTask.objects.get_or_create(
+            has_recent_or_terminal = CrawlQueueTask.objects.filter(
                 university=u,
                 task_type=CrawlQueueTask.TYPE_LOGO,
-                status__in=(CrawlQueueTask.STATUS_PENDING, CrawlQueueTask.STATUS_RUNNING),
-                defaults={'country': u.country, 'priority': 15},
+            ).filter(
+                Q(status__in=(CrawlQueueTask.STATUS_PENDING, CrawlQueueTask.STATUS_RUNNING, CrawlQueueTask.STATUS_BLOCKED))
+                | Q(status=CrawlQueueTask.STATUS_FAILED, attempts__gte=F('max_attempts'))
+                | Q(status=CrawlQueueTask.STATUS_COMPLETED, finished_at__gte=now - timedelta(hours=12))
+            ).exists()
+            if has_recent_or_terminal:
+                continue
+            CrawlQueueTask.objects.create(
+                university=u,
+                country=u.country,
+                task_type=CrawlQueueTask.TYPE_LOGO,
+                priority=15,
             )
-            if is_new:
-                created += 1
+            created += 1
 
-        # 2. Universities with official_website but 0 active approved courses (respecting retry cooldown)
+        # 2. Universities with official_website but 0 active approved courses (respecting retry cooldown & block guard)
         zero_unis = (
             uni_qs.exclude(official_website='')
             .annotate(
@@ -78,20 +87,23 @@ class MissingDataRecoveryService:
             .order_by(F('qs_ranking').asc(nulls_last=True), 'id')
         )
         for u in zero_unis:
-            if u.last_sync_status == 'blocked' and CrawlQueueTask.objects.filter(
+            has_recent_or_terminal = CrawlQueueTask.objects.filter(
                 university=u,
                 task_type=CrawlQueueTask.TYPE_CATALOGUE,
-                status=CrawlQueueTask.STATUS_BLOCKED,
-            ).exists():
+            ).filter(
+                Q(status__in=(CrawlQueueTask.STATUS_PENDING, CrawlQueueTask.STATUS_RUNNING, CrawlQueueTask.STATUS_BLOCKED))
+                | Q(status=CrawlQueueTask.STATUS_FAILED, attempts__gte=F('max_attempts'))
+                | Q(status=CrawlQueueTask.STATUS_COMPLETED, finished_at__gte=now - timedelta(hours=12))
+            ).exists()
+            if has_recent_or_terminal:
                 continue
-            _, is_new = CrawlQueueTask.objects.get_or_create(
+            CrawlQueueTask.objects.create(
                 university=u,
+                country=u.country,
                 task_type=CrawlQueueTask.TYPE_CATALOGUE,
-                status__in=(CrawlQueueTask.STATUS_PENDING, CrawlQueueTask.STATUS_RUNNING),
-                defaults={'country': u.country, 'priority': 20},
+                priority=20,
             )
-            if is_new:
-                created += 1
+            created += 1
 
         # 3. Universities with active courses missing tuition, English, or Bangladesh rules
         if include_all_incomplete:
@@ -103,7 +115,11 @@ class MissingDataRecoveryService:
                 uni_qs.exclude(official_website='')
                 .filter(courses__is_active=True, courses__is_approved=True, courses__is_duplicate_merged=False)
                 .filter(
-                    Q(courses__tuition_fee__isnull=True)
+                    Q(
+                        courses__tuition_fee__isnull=True,
+                        courses__total_program_fee__isnull=True,
+                        courses__semester_tuition_fee__isnull=True,
+                    )
                     | Q(courses__min_ielts_overall__isnull=True)
                     | Q(courses__academic_background_requirements='')
                     | ~Q(courses__id__in=bd_course_ids)
@@ -112,14 +128,23 @@ class MissingDataRecoveryService:
                 .order_by(F('qs_ranking').asc(nulls_last=True), 'id')
             )
             for u in detail_unis:
-                _, is_new = CrawlQueueTask.objects.get_or_create(
+                has_recent_or_terminal = CrawlQueueTask.objects.filter(
                     university=u,
                     task_type=CrawlQueueTask.TYPE_DETAIL,
-                    status__in=(CrawlQueueTask.STATUS_PENDING, CrawlQueueTask.STATUS_RUNNING),
-                    defaults={'country': u.country, 'priority': 35},
+                ).filter(
+                    Q(status__in=(CrawlQueueTask.STATUS_PENDING, CrawlQueueTask.STATUS_RUNNING, CrawlQueueTask.STATUS_BLOCKED))
+                    | Q(status=CrawlQueueTask.STATUS_FAILED, attempts__gte=F('max_attempts'))
+                    | Q(status=CrawlQueueTask.STATUS_COMPLETED, finished_at__gte=now - timedelta(hours=12))
+                ).exists()
+                if has_recent_or_terminal:
+                    continue
+                CrawlQueueTask.objects.create(
+                    university=u,
+                    country=u.country,
+                    task_type=CrawlQueueTask.TYPE_DETAIL,
+                    priority=35,
                 )
-                if is_new:
-                    created += 1
+                created += 1
 
         return created
 
@@ -245,6 +270,22 @@ class GlobalAutomationPipeline:
                         final_status = CrawlQueueTask.STATUS_BLOCKED
                     elif run.status == 'failed' and run.discovered_count == 0:
                         raise RuntimeError(run.report_notes or 'Catalogue sync failed')
+                    elif run.discovered_count > 0:
+                        # Automatically ensure newly discovered programs get a bounded detail_enrichment task
+                        has_det = CrawlQueueTask.objects.filter(
+                            university=task.university,
+                            task_type=CrawlQueueTask.TYPE_DETAIL,
+                        ).filter(
+                            Q(status__in=(CrawlQueueTask.STATUS_PENDING, CrawlQueueTask.STATUS_RUNNING, CrawlQueueTask.STATUS_BLOCKED))
+                            | Q(status=CrawlQueueTask.STATUS_FAILED, attempts__gte=F('max_attempts'))
+                        ).exists()
+                        if not has_det:
+                            CrawlQueueTask.objects.create(
+                                university=task.university,
+                                country=task.country,
+                                task_type=CrawlQueueTask.TYPE_DETAIL,
+                                priority=25,
+                            )
 
                 elif task.task_type == CrawlQueueTask.TYPE_DETAIL and task.university:
                     enr = enrich_university_course_details(
@@ -288,12 +329,58 @@ class GlobalAutomationPipeline:
         return stats
 
     @classmethod
+    def process_all_permitted_queue(
+        cls,
+        country=None,
+        batch_size=25,
+        max_batches=40,
+        max_seconds=None,
+        max_pages=8,
+        max_courses=12,
+        auto_publish=True,
+        fetcher=None,
+    ):
+        """
+        Durable resumable queue loop that drains all executable pending CrawlQueueTask records
+        across controlled batches, saving progress after every task until queue is exhausted or budget reached.
+        """
+        import time
+
+        t0 = time.perf_counter()
+        agg = {'batches': 0, 'processed': 0, 'completed': 0, 'blocked': 0, 'failed': 0, 'stopped_early': False}
+        for _ in range(max(1, max_batches)):
+            if max_seconds is not None and (time.perf_counter() - t0) >= max_seconds:
+                agg['stopped_early'] = True
+                break
+            b_res = cls.process_queue_batch(
+                max_tasks=batch_size,
+                max_pages=max_pages,
+                max_courses=max_courses,
+                country=country,
+                auto_publish=auto_publish,
+                fetcher=fetcher,
+            )
+            agg['batches'] += 1
+            for k in ('processed', 'completed', 'blocked', 'failed'):
+                agg[k] += b_res.get(k, 0)
+            if b_res.get('stopped_early'):
+                agg['stopped_early'] = True
+                break
+            if b_res.get('processed', 0) == 0:
+                break
+        return agg
+
+    @classmethod
     def run_post_batch_verification_and_reconciliation(cls):
+        from core.services.data_quality_repair import run_all_phase42_corrections
+
+        p42 = run_all_phase42_corrections(apply=True)
         cleanups = {
             'quarantined': quarantine_invalid_courses(apply=True).get('flagged_count', 0),
             'dedup_merged': audit_and_merge_duplicates(apply=True).get('duplicate_rows_merged', 0),
             'faculty_cleaned': cleanup_noisy_faculty_departments(apply=True).get('cleaned_faculty_departments', 0),
             'scholarships_cleaned': cleanup_noisy_scholarships(apply=True).get('deactivated_scholarships', 0),
+            'phase42_corrections': p42,
         }
         for c in Country.objects.filter(is_active=True):
             reconcile_country_university_coverage(c)

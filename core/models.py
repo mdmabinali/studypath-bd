@@ -49,11 +49,15 @@ SYNCABLE_COURSE_FIELDS = [
     ('application_opening_date', 'Application Opening Date'),
     ('application_deadline', 'Application Deadline'),
     ('tuition_fee', 'International Tuition Fee'),
+    ('semester_tuition_fee', 'Semester Tuition Fee'),
     ('currency', 'Currency'),
     ('tuition_academic_year', 'Tuition Academic Year'),
     ('tuition_fee_period', 'Fee Period'),
     ('total_program_fee', 'Total Program Fee'),
     ('additional_mandatory_fees', 'Additional Mandatory Fees'),
+    ('application_fee', 'Application Fee'),
+    ('initial_deposit', 'Initial Deposit'),
+    ('teaching_language', 'Teaching Language'),
     ('min_ielts_overall', 'IELTS Overall'),
     ('min_ielts_listening', 'IELTS Listening'),
     ('min_ielts_reading', 'IELTS Reading'),
@@ -624,6 +628,19 @@ class Course(models.Model):
         (MOI_UNAVAILABLE, 'Information Not Available'),
     ]
 
+    TEACHING_LANG_ENGLISH = 'English'
+    TEACHING_LANG_KOREAN = 'Korean'
+    TEACHING_LANG_ENGLISH_AND_KOREAN = 'English and Korean'
+    TEACHING_LANG_OTHER = 'Other'
+    TEACHING_LANG_UNKNOWN = 'Unknown'
+    TEACHING_LANGUAGE_CHOICES = [
+        (TEACHING_LANG_ENGLISH, 'English'),
+        (TEACHING_LANG_KOREAN, 'Korean'),
+        (TEACHING_LANG_ENGLISH_AND_KOREAN, 'English and Korean'),
+        (TEACHING_LANG_OTHER, 'Other'),
+        (TEACHING_LANG_UNKNOWN, 'Unknown'),
+    ]
+
     university = models.ForeignKey(
         University,
         on_delete=models.CASCADE,
@@ -655,7 +672,12 @@ class Course(models.Model):
         default=COURSE_STATUS_ACTIVE,
     )
     international_student_availability = models.BooleanField(null=True, blank=True, default=True)
-    teaching_language = models.CharField(max_length=60, blank=True, default='English')
+    teaching_language = models.CharField(
+        max_length=60,
+        choices=TEACHING_LANGUAGE_CHOICES,
+        blank=True,
+        default=TEACHING_LANG_UNKNOWN,
+    )
     academic_year = models.CharField(max_length=32, blank=True, default='')
     faculty_department = models.CharField(max_length=255, blank=True, default='', verbose_name='Faculty / Department')
     course_overview = models.TextField(blank=True, default='')
@@ -667,6 +689,14 @@ class Course(models.Model):
         null=True,
         blank=True,
         validators=[MinValueValidator(Decimal('0.00'))],
+    )
+    semester_tuition_fee = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal('0.00'))],
+        help_text='International semester tuition fee if published separately from annual tuition.',
     )
     currency = models.CharField(
         max_length=10,
