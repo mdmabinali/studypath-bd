@@ -30,8 +30,10 @@ from core.models import (
     POLICY_LOCKED,
     SyncSettings,
     TuitionFee,
+    UniversityAdmissionPolicy,
 )
 from core.services.ai_extractor import verify_teaching_language_from_text
+from core.services.policy_engine import FOREIGN_OR_BILINGUAL_TITLE_RE
 
 
 def _record_correction(course, field_name, old_val, new_val, reason, source_url=''):
@@ -64,6 +66,14 @@ def audit_and_fix_teaching_languages(apply=True):
         for s in OfficialSource.objects.exclude(extracted_text_reference='').only(
             'course_id', 'source_url', 'extracted_text_reference'
         )
+    }
+    uni_lang_pol_map = {
+        p.university_id: p
+        for p in UniversityAdmissionPolicy.objects.filter(
+            policy_type=UniversityAdmissionPolicy.TYPE_TEACHING_LANG,
+            is_active=True,
+            verification_status='VERIFIED',
+        ).exclude(teaching_language__in=['', Course.TEACHING_LANG_UNKNOWN])
     }
 
     changes = []
@@ -99,6 +109,12 @@ def audit_and_fix_teaching_languages(apply=True):
             name_lang, name_ev = verify_teaching_language_from_text(c.name)
             if name_lang != Course.TEACHING_LANG_UNKNOWN:
                 verified_lang, ev = name_lang, name_ev
+        # Honor verified university/charter teaching-language policy (with foreign/bilingual exception guard)
+        if verified_lang == Course.TEACHING_LANG_UNKNOWN:
+            pol = uni_lang_pol_map.get(c.university_id)
+            if pol and not (pol.applicable_exceptions and FOREIGN_OR_BILINGUAL_TITLE_RE.search(c.name or '')):
+                verified_lang = pol.teaching_language
+                ev = pol.supporting_text or f'Verified policy ({pol.official_source_url})'
 
         if verified_lang == Course.TEACHING_LANG_ENGLISH:
             stats['verified_english'] += 1
@@ -394,17 +410,21 @@ def audit_and_clean_bd_requirements(apply=True):
     reclassified = []
     verified_bd = 0
     for req in AcademicRequirement.objects.filter(applicant_country__iexact='Bangladesh').select_related('course__university'):
-        blob = ' '.join(
-            filter(None, [req.supporting_text, req.required_qualification, req.official_source_url])
+        text_blob = ' '.join(
+            filter(None, [req.supporting_text, req.required_qualification])
         )
+        url_blob = req.official_source_url or ''
         has_bd_term = bool(
-            re.search(r'\b(bangladesh|hsc|ssc|higher\s+secondary\s+certificate|bangladeshi|alim|dakhil)\b', blob, re.I)
+            re.search(r'\b(bangladesh|hsc|ssc|higher\s+secondary\s+certificate|bangladeshi|alim|dakhil)\b', text_blob + ' ' + url_blob, re.I)
         )
         has_numeric_or_deg = bool(
             req.minimum_gpa is not None
-            or re.search(r'\b(gpa|cgpa|division|%|honours|bachelor|equivalent|year|grade)\b', blob, re.I)
+            or re.search(r'\b(gpa|cgpa|division|%|honours|bachelor|equivalent|year|grade)\b', text_blob, re.I)
         )
-        has_junk = bool(re.search(r'discontinue\s+programmes|entry\s+requirements,\s*or\s+fees|sat/act', blob, re.I))
+        has_junk = bool(
+            re.search(r'discontinue\s+programmes|entry\s+requirements,\s*or\s+fees|sat/act', text_blob, re.I)
+            or re.search(r'/news-and-stories/|/s/redirect\?|/articles/', url_blob, re.I)
+        )
         if has_bd_term and has_numeric_or_deg and not has_junk:
             verified_bd += 1
         else:

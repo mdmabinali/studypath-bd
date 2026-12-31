@@ -17,7 +17,7 @@ class Command(BaseCommand):
             '--mode',
             type=str,
             default='full',
-            choices=['discover', 'recover', 'batch', 'batch-all', 'full', 'resume', 'retry-failed', 'pause', 'stop', 'reconcile'],
+            choices=['discover', 'recover', 'batch', 'batch-all', 'full', 'resume', 'retry-failed', 'pause', 'stop', 'reconcile', 'phase5'],
             help='Pipeline operation mode.',
         )
         parser.add_argument('--country', type=str, default='', help='Optional country slug or name.')
@@ -69,6 +69,14 @@ class Command(BaseCommand):
         if mode == 'reconcile':
             res = GlobalAutomationPipeline.run_post_batch_verification_and_reconciliation()
             self.stdout.write(self.style.SUCCESS(f'Reconciled database cleanly: {res}'))
+            return
+        if mode == 'phase5':
+            res = GlobalAutomationPipeline.run_phase5_policy_and_recovery_sync(
+                country=target_country,
+                policy_limit=max(1, options['max_tasks']),
+                zero_recovery_limit=max(0, options['verify_limit']),
+            )
+            self.stdout.write(self.style.SUCCESS(f'Phase 5 policy & recovery sync completed: {res}'))
             return
 
         if mode in ('discover', 'full'):

@@ -1140,7 +1140,7 @@ async function renderCourse() {
                 <td>${escapeHtml(row.label)}</td>
                 <td>${escapeHtml(row.required)}</td>
                 <td>${escapeHtml(row.student)}</td>
-                <td>${row.met ? '✓ Meets' : '✕ Below'}</td>
+                <td>${row.met ? '✓ Meets' : (row.gap ? '✕ ' + escapeHtml(row.gap) : '✕ Below')}</td>
               </tr>
             `).join('')}
           </tbody>
@@ -1149,9 +1149,20 @@ async function renderCourse() {
       : '';
 
     const evSources = (ev.evidence_sources || []).map(u => safeHttpUrl(u)).filter(Boolean);
-    const evSourceHtml = evSources.length
-      ? `<p style="margin:8px 0 0;font-size:12px;color:#4f6180"><strong>Verified source:</strong> ${evSources.slice(0, 2).map(u => `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">Official Requirement Source ↗</a>`).join(' · ')}</p>`
+    const inheritedPols = Array.isArray(ev.inherited_policies) ? ev.inherited_policies : [];
+    const inheritedHtml = inheritedPols.length
+      ? `<p style="margin:6px 0 0;font-size:12px;color:#4f6180"><strong>Inherited policy evidence:</strong> ${inheritedPols.slice(0, 3).map(p => {
+          const pu = safeHttpUrl(p.official_source_url);
+          const lbl = `${p.criterion || p.policy_type} (${p.policy_scope})`;
+          return pu ? `<a href="${escapeHtml(pu)}" target="_blank" rel="noopener noreferrer">${escapeHtml(lbl)} ↗</a>` : escapeHtml(lbl);
+        }).join(' · ')}</p>`
       : '';
+    const pathwayHtml = ev.pathway_option
+      ? `<p style="margin:6px 0 0;font-size:12px;color:#3d5270"><strong>Pathway option:</strong> ${escapeHtml(ev.pathway_option)}</p>`
+      : '';
+    const evSourceHtml = (evSources.length
+      ? `<p style="margin:8px 0 0;font-size:12px;color:#4f6180"><strong>Verified source:</strong> ${evSources.slice(0, 2).map(u => `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">Official Requirement Source ↗</a>`).join(' · ')}</p>`
+      : '') + inheritedHtml + pathwayHtml;
     const subjCategoryHtml = ev.subject_category_label
       ? `<div style="margin-top:6px"><span class="subject-match-pill ${ev.overall_status === 'not_eligible' ? 'is-unmet' : (ev.subject_status === 'not_provided' || ev.subject_status === 'needs_verification' ? 'is-neutral' : '')}">${escapeHtml(ev.subject_category_label)}</span></div>`
       : '';

@@ -2067,6 +2067,9 @@ def discover_catalogue_url(university, fetcher, robot_parser):
 def _enrich_university_linked_policies(university, fetcher, robot_parser, visited):
     """Fetch verified university-level English/Bangladesh/Tuition/Scholarship pages & PDFs once to store institutional policy evidence."""
     from .models import Scholarship
+    from .services.policy_engine import discover_and_sync_university_policies
+
+    discover_and_sync_university_policies(university, fetcher=fetcher, max_pages=8)
 
     candidates = [
         ('english', getattr(university, 'english_page_url', '')),

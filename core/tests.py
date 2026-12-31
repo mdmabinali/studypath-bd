@@ -62,6 +62,7 @@ from .models import (
     SyncSettings,
     TuitionFee,
     University,
+    UniversityAdmissionPolicy,
     UniversityAlias,
     UniversityRanking,
 )
@@ -3692,8 +3693,8 @@ class PhaseUpgradeVerificationAndPerformanceTests(TestCase):
         self.assertGreaterEqual(au_summary['total_courses'], 25)
         self.assertGreaterEqual(au_summary['universities_count'], 1)
 
-        # 4. Screen 4 university_courses_api supports pagination, search & avoids course N+1 university/english queries
-        with self.assertNumQueries(7):
+        # 4. Screen 4 university_courses_api supports pagination, search & avoids course N+1 university/english/policy queries
+        with self.assertNumQueries(8):
             page1 = self.client.get(
                 reverse('core:university_courses_api', kwargs={'slug': self.uni.slug}),
                 {'page': '1', 'page_size': '10'},
@@ -5148,6 +5149,233 @@ class Phase42QualityCorrectionTests(TestCase):
         # Re-enqueuing blocked tasks must NOT create duplicates
         third_added = MissingDataRecoveryService.enqueue_incomplete_targets(country=self.uk)
         self.assertEqual(third_added, 0)
+
+
+class Phase5PolicyInheritanceAndMatchingTests(TestCase):
+    def setUp(self):
+        self.au, _ = Country.objects.get_or_create(slug='australia', defaults={'name': 'Australia', 'is_active': True})
+        self.uk, _ = Country.objects.get_or_create(slug='united-kingdom', defaults={'name': 'United Kingdom', 'is_active': True})
+        self.uni = University.objects.create(
+            country=self.uk,
+            name='Manchester Test University',
+            official_website='https://www.manchester-test.ac.uk',
+            is_active=True,
+            is_demo=False,
+        )
+        self.pg_cs = Course.objects.create(
+            university=self.uni,
+            name='MSc Advanced Computer Science',
+            degree_level=Course.DEGREE_MASTERS,
+            faculty_department='Faculty of Science and Engineering',
+            official_source_url='https://www.manchester-test.ac.uk/msc-cs',
+            is_verified=True,
+            verification_date=date.today(),
+            is_approved=True,
+            is_active=True,
+            teaching_language='Unknown',
+        )
+        self.pg_nursing = Course.objects.create(
+            university=self.uni,
+            name='MSc Nursing Studies',
+            degree_level=Course.DEGREE_MASTERS,
+            faculty_department='Faculty of Biology Medicine and Health',
+            official_source_url='https://www.manchester-test.ac.uk/msc-nursing',
+            min_ielts_overall=Decimal('7.0'),
+            min_ielts_listening=Decimal('7.0'),
+            min_ielts_reading=Decimal('7.0'),
+            min_ielts_writing=Decimal('7.0'),
+            min_ielts_speaking=Decimal('7.0'),
+            is_verified=True,
+            verification_date=date.today(),
+            is_approved=True,
+            is_active=True,
+        )
+        self.ug_eng = Course.objects.create(
+            university=self.uni,
+            name='BEng Civil Engineering',
+            degree_level=Course.DEGREE_BACHELORS,
+            official_source_url='https://www.manchester-test.ac.uk/beng-civil',
+            is_verified=True,
+            verification_date=date.today(),
+            is_approved=True,
+            is_active=True,
+            teaching_language='Unknown',
+        )
+
+    def test_policy_inheritance_precedence_exceptions_and_provenance(self):
+        from core.services.policy_engine import resolve_effective_course_policies
+
+        # Degree-level Bangladesh policy + university English baseline + teaching language policy + stricter Faculty rule
+        UniversityAdmissionPolicy.objects.create(
+            university=self.uni,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_DEGREE,
+            policy_type=UniversityAdmissionPolicy.TYPE_BANGLADESH,
+            degree_level=Course.DEGREE_MASTERS,
+            applicant_country='Bangladesh',
+            min_bachelor_cgpa=Decimal('3.00'),
+            bd_three_year_bachelor_policy='pathway_required',
+            bd_four_year_bachelor_policy='accepted',
+            pathway_option="Pre-Master's available for 3-year degrees",
+            official_source_url='https://www.manchester-test.ac.uk/bangladesh',
+            verification_date=date.today(),
+            supporting_text='Bangladesh 4-year Honours CGPA 3.00/4.00 required.',
+        )
+        UniversityAdmissionPolicy.objects.create(
+            university=self.uni,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_FACULTY,
+            policy_type=UniversityAdmissionPolicy.TYPE_BANGLADESH,
+            degree_level=Course.DEGREE_MASTERS,
+            applicant_country='Bangladesh',
+            faculty_name='Faculty of Biology Medicine and Health',
+            min_bachelor_cgpa=Decimal('3.30'),
+            official_source_url='https://www.manchester-test.ac.uk/fbmh-bd',
+            verification_date=date.today(),
+        )
+        UniversityAdmissionPolicy.objects.create(
+            university=self.uni,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_DEGREE,
+            policy_type=UniversityAdmissionPolicy.TYPE_ENGLISH,
+            degree_level=Course.DEGREE_MASTERS,
+            applicant_country='International',
+            min_ielts_overall=Decimal('6.5'),
+            min_ielts_listening=Decimal('6.0'),
+            min_ielts_reading=Decimal('6.0'),
+            min_ielts_writing=Decimal('6.0'),
+            min_ielts_speaking=Decimal('6.0'),
+            min_pte_overall=59,
+            official_source_url='https://www.manchester-test.ac.uk/pg-english',
+            verification_date=date.today(),
+        )
+        UniversityAdmissionPolicy.objects.create(
+            university=self.uni,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_UNIVERSITY,
+            policy_type=UniversityAdmissionPolicy.TYPE_TEACHING_LANG,
+            degree_level=UniversityAdmissionPolicy.DEGREE_ALL,
+            applicant_country='International',
+            teaching_language='English',
+            official_source_url='https://www.manchester-test.ac.uk/english-delivery',
+            verification_date=date.today(),
+            supporting_text='All taught courses are delivered in English.',
+        )
+
+        # General PG course inherits PG Bangladesh 3.00, IELTS 6.5 (bands 6.0), PTE 59, teaching language English
+        res_cs = resolve_effective_course_policies(self.pg_cs)
+        self.assertEqual(res_cs['min_bachelor_cgpa'], Decimal('3.00'))
+        self.assertEqual(res_cs['min_ielts_overall'], Decimal('6.5'))
+        self.assertEqual(res_cs['min_ielts_writing'], Decimal('6.0'))
+        self.assertEqual(res_cs['min_pte_overall'], 59)
+        self.assertEqual(res_cs['teaching_language'], 'English')
+        self.assertGreaterEqual(len(res_cs['provenance_items']), 3)
+
+        # Nursing exception preserves stricter IELTS 7.0 + stricter faculty CGPA 3.30
+        res_nursing = resolve_effective_course_policies(self.pg_nursing)
+        self.assertEqual(res_nursing['min_ielts_overall'], Decimal('7.0'))
+        self.assertEqual(res_nursing['min_bachelor_cgpa'], Decimal('3.30'))
+
+        # CSE 3.20 + IELTS 6.5 (no band < 6.0) profile with missing tuition should be Verified Match for MSc CS and Improvement Required for Nursing
+        profile = StudentProfile.objects.create(
+            first_name='Tariq',
+            last_name='Hasan',
+            mobile='01712345678',
+            email='tariq@example.com',
+            ssc_gpa=Decimal('4.80'),
+            ssc_passing_year=2017,
+            hsc_gpa=Decimal('4.60'),
+            hsc_passing_year=2019,
+            bachelor_cgpa=Decimal('3.20'),
+            bachelor_passing_year=2024,
+            bachelor_subject_raw='Computer Science and Engineering',
+            bachelor_subject_normalized='Computer Science',
+            ielts_overall=Decimal('6.5'),
+        )
+        bands = {'listening': 6.5, 'reading': 6.5, 'writing': 6.0, 'speaking': 6.5}
+        ev_cs = evaluate_course_eligibility(profile, self.pg_cs, student_english_bands=bands)
+        self.assertEqual(ev_cs['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
+        self.assertEqual(ev_cs['effective_teaching_language'], 'English')
+        self.assertTrue(ev_cs['is_eligible_for_display'])
+
+        # Missing band scores on profile -> must NOT report Verified Match when band mins exist
+        ev_cs_nobands = evaluate_course_eligibility(profile, self.pg_cs, student_english_bands=None)
+        self.assertEqual(ev_cs_nobands['overall_status'], EligibilityResult.STATUS_PROFILE_INCOMPLETE)
+
+        # Nursing IELTS 7.0 fails -> excluded with clear explanation
+        ev_nurs = evaluate_course_eligibility(profile, self.pg_nursing, student_english_bands=bands)
+        self.assertIn(ev_nurs['overall_status'], (EligibilityResult.STATUS_NOT_ELIGIBLE, EligibilityResult.STATUS_IMPROVEMENT_REQUIRED))
+        self.assertFalse(ev_nurs['is_eligible_for_display'])
+
+        # Unknown teaching language blocks Verified Match even when GPAs/English match
+        UniversityAdmissionPolicy.objects.filter(
+            university=self.uni, policy_type=UniversityAdmissionPolicy.TYPE_TEACHING_LANG
+        ).update(teaching_language='Unknown')
+        ev_unknown_lang = evaluate_course_eligibility(profile, self.pg_cs, student_english_bands=bands)
+        self.assertEqual(ev_unknown_lang['overall_status'], EligibilityResult.STATUS_INSUFFICIENT_INFO)
+
+    def test_automated_bd_english_language_extraction_and_lock_protection(self):
+        from core.services.policy_engine import discover_and_sync_university_policies, extract_bangladesh_policies_from_text
+
+        html = """
+        <html><body>
+        <h1>Bangladesh Entry Requirements</h1>
+        <p>For undergraduate entry, applicants with Bangladesh Higher Secondary Certificate (HSC) need GPA 4.00 out of 5.00.</p>
+        <p>For Master's entry, a 4-year Bachelor (Honours) degree with CGPA 2.75 out of 4.00 is required. 3-year Bachelor + Master's accepted.</p>
+        <p>All courses at Manchester Test University are taught and assessed in English.</p>
+        <p>Postgraduate IELTS 6.5 overall with no band less than 6.0, or PTE Academic 59. Waiver if previous degree taught entirely in English.</p>
+        </body></html>
+        """
+        self.uni.bangladesh_requirements_url = 'https://www.manchester-test.ac.uk/bangladesh'
+        self.uni.save(update_fields=['bangladesh_requirements_url'])
+
+        res = discover_and_sync_university_policies(
+            self.uni,
+            fetcher=lambda u: FetchResult(url=u, status=200, body=html) if 'robots.txt' not in u else FetchResult(url=u, status=404, body=''),
+        )
+        self.assertGreaterEqual(res['policies_created'], 3)
+        self.assertEqual(res['teaching_lang_updated'], 3)
+        self.pg_cs.refresh_from_db()
+        self.assertEqual(self.pg_cs.teaching_language, 'English')
+
+        # Locked policy cannot be overwritten
+        bd_ug = UniversityAdmissionPolicy.objects.get(
+            university=self.uni,
+            policy_type=UniversityAdmissionPolicy.TYPE_BANGLADESH,
+            degree_level=Course.DEGREE_BACHELORS,
+        )
+        self.assertEqual(bd_ug.min_hsc_gpa, Decimal('4.00'))
+        bd_ug.min_hsc_gpa = Decimal('4.75')
+        bd_ug.is_locked = True
+        bd_ug.save()
+        discover_and_sync_university_policies(
+            self.uni,
+            fetcher=lambda u: FetchResult(url=u, status=200, body=html) if 'robots.txt' not in u else FetchResult(url=u, status=404, body=''),
+        )
+        bd_ug.refresh_from_db()
+        self.assertEqual(bd_ug.min_hsc_gpa, Decimal('4.75'))
+
+        # Verify Foundation GPA does not leak into BD HSC GPA
+        fake_bd = extract_bangladesh_policies_from_text(
+            'Bangladesh applicants can join Foundation with Diploma CGPA 3.00 or ATAR 75.',
+            source_url='https://www.manchester-test.ac.uk/fdn',
+        )
+        if fake_bd:
+            self.assertIsNone(fake_bd[0].get('min_hsc_gpa'))
+
+    def test_admin_dashboard_and_zero_course_audit(self):
+        from core.services.policy_engine import audit_zero_course_universities, get_phase5_policy_metrics
+
+        University.objects.create(country=self.au, name='No Domain Uni', official_website='', is_active=True)
+        audit = audit_zero_course_universities()
+        self.assertGreaterEqual(audit['categories']['missing_verified_domain'], 1)
+        metrics = get_phase5_policy_metrics()
+        self.assertIn('teaching_language_covered', metrics)
+
+        User = get_user_model()
+        staff = User.objects.create_superuser('admin_p5', 'admin@example.com', 'pass12345')
+        client = Client()
+        client.force_login(staff)
+        resp = client.get('/admin/core/course/data-quality/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b'Phase 5', resp.content)
+
 
 
 

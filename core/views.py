@@ -47,6 +47,7 @@ from .models import (
     SynchronizationJob,
     SyncSettings,
     University,
+    UniversityAdmissionPolicy,
     FieldProvenance,
 )
 from .qs_rankings import sync_qs_rankings
@@ -243,7 +244,11 @@ def _serialize_course(course, university_scholarships=None, eligibility=None):
         'faculty_department': course.faculty_department,
         'course_overview': course.course_overview,
         'study_mode': course.study_mode,
-        'teaching_language': course.teaching_language or 'Unknown',
+        'teaching_language': (
+            eligibility.get('effective_teaching_language')
+            if eligibility and (not course.teaching_language or course.teaching_language == 'Unknown')
+            else (course.teaching_language or 'Unknown')
+        ),
         'tuition_fee': f'{course.tuition_fee:,.2f}' if course.tuition_fee is not None else '',
         'semester_tuition_fee': (
             f'{course.semester_tuition_fee:,.2f}' if course.semester_tuition_fee is not None else ''
@@ -453,6 +458,11 @@ def _build_catalog_payload(student_profile=None, persist_eligibility=False, only
                 queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
                 to_attr='prefetched_english_requirements',
             ),
+            Prefetch(
+                'admission_policies',
+                queryset=UniversityAdmissionPolicy.objects.filter(is_active=True, verification_status='VERIFIED'),
+                to_attr='prefetched_admission_policies',
+            ),
             'aliases',
         )
         .order_by('name')
@@ -654,6 +664,11 @@ def universities_api(request, country_slug=None):
                 queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
                 to_attr='prefetched_english_requirements',
             ),
+            Prefetch(
+                'admission_policies',
+                queryset=UniversityAdmissionPolicy.objects.filter(is_active=True, verification_status='VERIFIED'),
+                to_attr='prefetched_admission_policies',
+            ),
             'aliases',
         )
         .order_by('name')
@@ -764,6 +779,11 @@ def university_detail_api(request, slug):
                 queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
                 to_attr='prefetched_english_requirements',
             ),
+            Prefetch(
+                'admission_policies',
+                queryset=UniversityAdmissionPolicy.objects.filter(is_active=True, verification_status='VERIFIED'),
+                to_attr='prefetched_admission_policies',
+            ),
             'aliases',
         ),
         slug=slug,
@@ -860,6 +880,11 @@ def recommendations_summary_api(request):
                 'english_requirements',
                 queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
                 to_attr='prefetched_english_requirements',
+            ),
+            Prefetch(
+                'admission_policies',
+                queryset=UniversityAdmissionPolicy.objects.filter(is_active=True, verification_status='VERIFIED'),
+                to_attr='prefetched_admission_policies',
             ),
         )
     )
@@ -1129,7 +1154,12 @@ def university_courses_api(request, slug):
                 'english_requirements',
                 queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
                 to_attr='prefetched_english_requirements',
-            )
+            ),
+            Prefetch(
+                'admission_policies',
+                queryset=UniversityAdmissionPolicy.objects.filter(is_active=True, verification_status='VERIFIED'),
+                to_attr='prefetched_admission_policies',
+            ),
         ),
         slug=slug,
         is_active=True,
@@ -1241,6 +1271,11 @@ def course_detail_api(request, course_id):
                 'university__english_requirements',
                 queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
                 to_attr='prefetched_english_requirements',
+            ),
+            Prefetch(
+                'university__admission_policies',
+                queryset=UniversityAdmissionPolicy.objects.filter(is_active=True, verification_status='VERIFIED'),
+                to_attr='prefetched_admission_policies',
             ),
         ),
         pk=course_id,

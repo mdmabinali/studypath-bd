@@ -29,6 +29,7 @@ from .csv_import import (
     validate_csv_import,
 )
 from .source_adapters import generate_full_database_quality_audit
+from .services.policy_engine import get_phase5_policy_metrics
 from .forms import ApplyRequirementTemplateForm, CourseCSVImportForm
 from .models import (
     AcademicRequirement,
@@ -67,6 +68,7 @@ from .models import (
     SubjectTaxonomy,
     SyncSettings,
     University,
+    UniversityAdmissionPolicy,
     UniversityAlias,
 )
 
@@ -646,6 +648,7 @@ class CourseAdmin(admin.ModelAdmin):
                 return redirect('admin:core_course_data_quality')
 
         country_rows = generate_full_database_quality_audit()
+        phase5_metrics = get_phase5_policy_metrics()
         active_courses = Course.objects.filter(is_active=True, is_approved=True, is_duplicate_merged=False)
         last_run = SourceSyncRun.objects.order_by('-started_at').first()
         cfg = SyncSettings.get_solo()
@@ -704,6 +707,7 @@ class CourseAdmin(admin.ModelAdmin):
             'sync_control_state': cfg.sync_control_state,
             'checkpoint_notes': cfg.current_checkpoint_notes,
             'daily_sync_enabled': cfg.daily_sync_enabled,
+            'phase5': phase5_metrics,
         }
         return TemplateResponse(
             request,
@@ -1607,3 +1611,31 @@ class CourseIntakeAdmin(admin.ModelAdmin):
 class FacultyAdmin(admin.ModelAdmin):
     list_display = ('faculty_name', 'department_name', 'university')
     search_fields = ('faculty_name', 'department_name', 'university__name')
+
+
+@admin.register(UniversityAdmissionPolicy)
+class UniversityAdmissionPolicyAdmin(admin.ModelAdmin):
+    list_display = (
+        'university',
+        'policy_type',
+        'policy_scope',
+        'degree_level',
+        'applicant_country',
+        'affected_courses_count',
+        'min_hsc_gpa',
+        'min_bachelor_cgpa',
+        'min_ielts_overall',
+        'teaching_language',
+        'verification_status',
+        'is_locked',
+    )
+    list_filter = ('policy_type', 'policy_scope', 'degree_level', 'applicant_country', 'verification_status', 'is_locked')
+    search_fields = ('university__name', 'faculty_name', 'supporting_text', 'official_source_url')
+    readonly_fields = ('created_at', 'updated_at')
+
+    @admin.display(description='Affected Courses')
+    def affected_courses_count(self, obj):
+        qs = obj.university.courses.filter(is_active=True, is_approved=True, is_duplicate_merged=False)
+        if obj.degree_level and obj.degree_level != UniversityAdmissionPolicy.DEGREE_ALL:
+            qs = qs.filter(degree_level=obj.degree_level)
+        return qs.count()

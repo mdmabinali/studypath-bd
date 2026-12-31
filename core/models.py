@@ -2336,3 +2336,133 @@ class CrawlQueueTask(models.Model):
     def __str__(self):
         target = self.university.name if self.university_id else (self.country.name if self.country_id else 'Global')
         return f'[{self.get_status_display()}] {target} ({self.get_task_type_display()})'
+
+
+class UniversityAdmissionPolicy(models.Model):
+    """
+    Normalized, evidence-backed admission, Bangladesh qualification, English language,
+    teaching language, and tuition schedule policy stored once and inherited across
+    applicable courses (precedence: course > department/faculty > campus > degree_level > university).
+    """
+
+    SCOPE_UNIVERSITY = 'university'
+    SCOPE_DEGREE = 'degree_level'
+    SCOPE_CAMPUS = 'campus'
+    SCOPE_FACULTY = 'faculty'
+    SCOPE_DEPARTMENT = 'department'
+    SCOPE_COURSE = 'course'
+    POLICY_SCOPE_CHOICES = [
+        (SCOPE_UNIVERSITY, 'University-wide'),
+        (SCOPE_DEGREE, 'Degree Level'),
+        (SCOPE_CAMPUS, 'Campus'),
+        (SCOPE_FACULTY, 'Faculty'),
+        (SCOPE_DEPARTMENT, 'Department'),
+        (SCOPE_COURSE, 'Course Override'),
+    ]
+
+    TYPE_GENERAL_UG = 'general_ug'
+    TYPE_GENERAL_PG = 'general_pg'
+    TYPE_INTERNATIONAL = 'international'
+    TYPE_BANGLADESH = 'bangladesh'
+    TYPE_ENGLISH = 'english'
+    TYPE_TEACHING_LANG = 'teaching_language'
+    TYPE_TUITION = 'tuition_schedule'
+    TYPE_EXEMPTIONS = 'exemptions'
+    POLICY_TYPE_CHOICES = [
+        (TYPE_GENERAL_UG, 'General Undergraduate'),
+        (TYPE_GENERAL_PG, 'General Postgraduate'),
+        (TYPE_INTERNATIONAL, 'International Admissions'),
+        (TYPE_BANGLADESH, 'Bangladesh Qualification Policy'),
+        (TYPE_ENGLISH, 'English Language Policy'),
+        (TYPE_TEACHING_LANG, 'Teaching Language Policy'),
+        (TYPE_TUITION, 'Tuition Schedule'),
+        (TYPE_EXEMPTIONS, 'English / Academic Exemptions'),
+    ]
+
+    DEGREE_ALL = 'all'
+    DEGREE_CHOICES = [
+        (DEGREE_ALL, 'All Degrees'),
+        (Course.DEGREE_BACHELORS, "Bachelor's"),
+        (Course.DEGREE_MASTERS, "Master's"),
+        (Course.DEGREE_DOCTORAL, 'Doctoral'),
+    ]
+
+    BD_THREE_YR_CHOICES = [
+        ('unspecified', 'Not Published'),
+        ('accepted', 'Accepted Directly'),
+        ('accepted_with_masters', '3-Year Bachelor + Master Accepted'),
+        ('pathway_required', 'Pre-Master / Qualifying Year Required'),
+        ('not_accepted', 'Not Accepted for Direct Master Entry'),
+    ]
+
+    university = models.ForeignKey(University, on_delete=models.CASCADE, related_name='admission_policies')
+    faculty = models.ForeignKey(Faculty, null=True, blank=True, on_delete=models.SET_NULL, related_name='admission_policies')
+    campus = models.ForeignKey(Campus, null=True, blank=True, on_delete=models.SET_NULL, related_name='admission_policies')
+    faculty_name = models.CharField(max_length=255, blank=True, default='', db_index=True)
+    department_name = models.CharField(max_length=255, blank=True, default='')
+    policy_scope = models.CharField(max_length=24, choices=POLICY_SCOPE_CHOICES, default=SCOPE_UNIVERSITY, db_index=True)
+    policy_type = models.CharField(max_length=32, choices=POLICY_TYPE_CHOICES, default=TYPE_INTERNATIONAL, db_index=True)
+    degree_level = models.CharField(max_length=20, choices=DEGREE_CHOICES, default=DEGREE_ALL, db_index=True)
+    applicant_country = models.CharField(max_length=80, blank=True, default='International', db_index=True)
+    effective_academic_year = models.CharField(max_length=32, blank=True, default='')
+    intake_scope = models.CharField(max_length=120, blank=True, default='')
+
+    # Academic & Bangladesh equivalency thresholds
+    min_ssc_gpa = models.DecimalField(max_digits=4, decimal_places=2, null=True, blank=True)
+    min_hsc_gpa = models.DecimalField(max_digits=4, decimal_places=2, null=True, blank=True)
+    min_bachelor_cgpa = models.DecimalField(max_digits=4, decimal_places=2, null=True, blank=True)
+    min_gpa_cgpa = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    grading_scale = models.CharField(max_length=120, blank=True, default='')
+    accepted_qualification = models.CharField(max_length=255, blank=True, default='')
+    bd_three_year_bachelor_policy = models.CharField(max_length=40, choices=BD_THREE_YR_CHOICES, default='unspecified')
+    bd_four_year_bachelor_policy = models.CharField(max_length=40, default='unspecified')
+    pathway_option = models.CharField(max_length=160, blank=True, default='')
+    prerequisite_rules = models.TextField(blank=True, default='')
+
+    # English & teaching language policy
+    min_ielts_overall = models.DecimalField(max_digits=3, decimal_places=1, null=True, blank=True)
+    min_ielts_listening = models.DecimalField(max_digits=3, decimal_places=1, null=True, blank=True)
+    min_ielts_reading = models.DecimalField(max_digits=3, decimal_places=1, null=True, blank=True)
+    min_ielts_writing = models.DecimalField(max_digits=3, decimal_places=1, null=True, blank=True)
+    min_ielts_speaking = models.DecimalField(max_digits=3, decimal_places=1, null=True, blank=True)
+    min_pte_overall = models.PositiveSmallIntegerField(null=True, blank=True)
+    min_pte_band_notes = models.CharField(max_length=255, blank=True, default='')
+    toefl_requirement = models.CharField(max_length=120, blank=True, default='')
+    duolingo_requirement = models.CharField(max_length=120, blank=True, default='')
+    topik_requirement = models.CharField(max_length=120, blank=True, default='')
+    english_exemptions = models.TextField(blank=True, default='')
+    moi_policy = models.CharField(max_length=32, blank=True, default='')
+    teaching_language = models.CharField(max_length=32, blank=True, default='')
+
+    # Fee schedule baseline (when university publishes fee by degree/faculty band)
+    tuition_annual_fee = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    tuition_semester_fee = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    tuition_total_fee = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    tuition_currency = models.CharField(max_length=10, blank=True, default='')
+    fee_period = models.CharField(max_length=40, blank=True, default='')
+
+    # Provenance & governance
+    applicable_exceptions = models.TextField(blank=True, default='')
+    source_document = models.CharField(max_length=255, blank=True, default='')
+    official_source_url = models.URLField(max_length=500, blank=True, default='')
+    supporting_text = models.TextField(blank=True, default='')
+    verification_date = models.DateField(null=True, blank=True)
+    verification_status = models.CharField(max_length=32, blank=True, default='VERIFIED', db_index=True)
+    rule_confidence = models.CharField(max_length=24, blank=True, default='verified')
+    is_locked = models.BooleanField(default=False, help_text='Locks this policy record from automated overwrites.')
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['university__name', 'policy_scope', 'degree_level', 'policy_type']
+        verbose_name = 'University Admission Policy'
+        verbose_name_plural = 'University Admission Policies'
+        indexes = [
+            models.Index(fields=['university', 'is_active', 'degree_level']),
+            models.Index(fields=['university', 'policy_type', 'applicant_country']),
+        ]
+
+    def __str__(self):
+        return f'{self.university.name} · {self.get_policy_type_display()} ({self.degree_level} / {self.applicant_country})'
+

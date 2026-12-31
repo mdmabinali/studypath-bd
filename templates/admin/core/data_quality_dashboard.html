@@ -15,6 +15,7 @@
       <a class="button" href="{% url 'admin:core_coursesyncdraft_changelist' %}?status__exact=pending">Review Drafts ({{ summary.pending_drafts }})</a>
       <a class="button" href="{% url 'admin:core_pendingcoursechange_changelist' %}">Review Changes</a>
       <a class="button" href="{% url 'admin:core_lockedfieldpolicy_changelist' %}">Locked Fields</a>
+      <a class="button" href="{% url 'admin:core_universityadmissionpolicy_changelist' %}">Admission Policies ({{ summary.phase5.total_policies }})</a>
       <a class="button" href="{% url 'admin:core_crawlqueuetask_changelist' %}">Queue ({{ summary.pending_queue_tasks }} Pending)</a>
       <a class="button" href="{% url 'admin:core_coursechangehistory_changelist' %}">Restore History</a>
     </div>
@@ -29,6 +30,18 @@
     <div class="module" style="padding:12px;"><strong>Drafts vs Unapproved</strong><div style="font-size:22px;font-weight:700;">{{ summary.pending_drafts }} / {{ summary.unapproved_courses }}</div><small>Global Pending Drafts vs Unapproved Courses</small></div>
     <div class="module" style="padding:12px;"><strong>Queue / Site Health</strong><div style="font-size:20px;font-weight:700;">Blocked {{ summary.blocked_tasks }} / Failed {{ summary.failed_tasks }}</div><small>Site Blocks: {{ summary.restricted_websites }} · Failures: {{ summary.failed_websites }} · Dups: {{ summary.duplicate_records }}</small></div>
     <div class="module" style="padding:12px;"><strong>Sync Schedule</strong><div style="font-size:14px;font-weight:700;margin-top:4px;">Last: {% if summary.last_sync %}{{ summary.last_sync|date:"Y-m-d H:i" }}{% else %}Never{% endif %}</div><small>Next: {% if summary.next_sync %}{{ summary.next_sync|date:"Y-m-d H:i" }}{% else %}Manual{% endif %} · Auto: {% if summary.daily_sync_enabled %}ON{% else %}OFF{% endif %}</small></div>
+  </div>
+
+  <div class="module" style="padding:14px;margin-bottom:22px;">
+    <h2 style="margin-top:0;">Phase 5 — Policy Inheritance, BD Qualification, Language &amp; Zero-Course Diagnostics</h2>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;">
+      <div><strong>Direct vs Inherited Acad</strong><div>{{ summary.phase5.direct_academic_requirements }} / {{ summary.phase5.inherited_academic_requirements }}</div><small>BD Policy Unis: {{ summary.phase5.bangladesh_policy_universities }}</small></div>
+      <div><strong>Direct vs Inherited English</strong><div>{{ summary.phase5.direct_english_requirements }} / {{ summary.phase5.inherited_english_requirements }}</div><small>Total Active Policies: {{ summary.phase5.total_policies }}</small></div>
+      <div><strong>Teaching Language Covered</strong><div>{{ summary.phase5.teaching_language_covered }} / {{ summary.phase5.total_courses }}</div><small>Verified via course or official policy</small></div>
+      <div><strong>Verified Tuition Fees</strong><div>{{ summary.phase5.verified_tuition_covered }} / {{ summary.phase5.total_courses }}</div><small>Annual / Semester / Total fee records</small></div>
+      <div><strong>Policy Health</strong><div>Missing: {{ summary.phase5.unis_missing_policies }} unis</div><small>Conflicts detected: {{ summary.phase5.conflicting_policies }}</small></div>
+      <div><strong>Zero-Course Root Causes</strong><div style="font-size:12px;">Domain Miss: {{ summary.phase5.zero_course_audit.categories.missing_verified_domain }} · Blocked: {{ summary.phase5.zero_course_audit.categories.access_restriction_or_blocked }} · JS/Cat: {{ summary.phase5.zero_course_audit.categories.js_or_dynamic_search_catalogue }} · PDF: {{ summary.phase5.zero_course_audit.categories.pdf_or_handbook_catalogue }}</div></div>
+    </div>
   </div>
 
   <div class="module" style="padding:16px;margin-bottom:22px;">

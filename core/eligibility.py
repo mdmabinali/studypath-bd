@@ -5,6 +5,7 @@ from django.db import transaction
 
 from .models import Course, EligibilityResult
 from .services.course_deduplication import deduplicate_courses_in_memory
+from .services.policy_engine import resolve_effective_course_policies
 from .services.subject_matcher import (
     MATCH_CATEGORY_LABELS,
     MATCH_NEEDS_VERIFICATION,
@@ -85,16 +86,32 @@ def _has_ielts_band_requirements(course):
     )
 
 
-def _effective_academic_thresholds(course):
+def _effective_academic_thresholds(course, resolved_policies=None):
     """
-    Resolve explicit SSC/HSC/Bachelor GPA thresholds safely.
-    Never treats Foundation, Diploma, STPM, percentage, or unspecified grading_scale
-    values as Bangladeshi HSC (5.00) or Bachelor (4.00) GPA without explicit equivalency.
+    Resolve explicit SSC/HSC/Bachelor GPA thresholds safely from course overrides and
+    verified inherited Bangladesh/degree policies. Never treats Foundation, Diploma, STPM,
+    percentage, or unspecified grading_scale values as Bangladeshi HSC (5.00) or Bachelor (4.00) GPA
+    without explicit official equivalency.
     """
-    min_ssc = course.min_ssc_gpa
-    min_hsc = course.min_hsc_gpa
-    min_bachelor = course.min_bachelor_cgpa
+    resolved = resolved_policies or {}
+    min_ssc = resolved.get('min_ssc_gpa') if resolved.get('min_ssc_gpa') is not None else course.min_ssc_gpa
+    min_hsc = resolved.get('min_hsc_gpa') if resolved.get('min_hsc_gpa') is not None else course.min_hsc_gpa
+    min_bachelor = (
+        resolved.get('min_bachelor_cgpa')
+        if resolved.get('min_bachelor_cgpa') is not None
+        else course.min_bachelor_cgpa
+    )
     unknown_equivalency_msg = ''
+
+    # Also consult course-specific verified Bangladesh AcademicRequirement rows if course GPAs are unset
+    acad_reqs = getattr(course, 'prefetched_academic_requirements', None)
+    if acad_reqs:
+        for req in acad_reqs:
+            if (req.applicant_country or '').lower() == 'bangladesh' and req.minimum_gpa is not None and req.maximum_gpa_scale is not None:
+                if req.maximum_gpa_scale == Decimal('5.00') and course.degree_level == Course.DEGREE_BACHELORS and min_hsc is None:
+                    min_hsc = req.minimum_gpa
+                elif req.maximum_gpa_scale == Decimal('4.00') and course.degree_level in (Course.DEGREE_MASTERS, Course.DEGREE_DOCTORAL) and min_bachelor is None:
+                    min_bachelor = req.minimum_gpa
 
     if course.min_gpa_cgpa is not None:
         scale = (course.grading_scale or '').strip().lower()
@@ -106,10 +123,11 @@ def _effective_academic_thresholds(course):
         )
         is_foreign_non_equiv = (not scale) or any(marker in scale for marker in non_bd_markers)
         if is_foreign_non_equiv:
-            unknown_equivalency_msg = (
-                f"Course lists minimum grade {val:.2f} ({course.grading_scale or 'unspecified scale'}); "
-                'verified Bangladeshi qualification equivalency is unknown and cannot be assumed as passed.'
-            )
+            if min_hsc is None and min_bachelor is None and min_ssc is None:
+                unknown_equivalency_msg = (
+                    f"Course lists minimum grade {val:.2f} ({course.grading_scale or 'unspecified scale'}); "
+                    'verified Bangladeshi qualification equivalency is unknown and cannot be assumed as passed.'
+                )
         else:
             if ('5.0' in scale or '5' in scale or 'hsc' in scale) and course.degree_level == Course.DEGREE_BACHELORS and val <= Decimal('5.00'):
                 if min_hsc is None:
@@ -117,7 +135,7 @@ def _effective_academic_thresholds(course):
             elif ('4.0' in scale or '4' in scale or 'bachelor' in scale) and course.degree_level in (Course.DEGREE_MASTERS, Course.DEGREE_DOCTORAL) and val <= Decimal('4.00'):
                 if min_bachelor is None:
                     min_bachelor = val
-            else:
+            elif min_hsc is None and min_bachelor is None and min_ssc is None:
                 unknown_equivalency_msg = (
                     f"Course lists minimum grade {val:.2f} ({course.grading_scale}); "
                     'verified Bangladeshi qualification equivalency requires manual confirmation.'
@@ -126,7 +144,7 @@ def _effective_academic_thresholds(course):
     return min_ssc, min_hsc, min_bachelor, unknown_equivalency_msg
 
 
-def _evaluate_academic(profile, course):
+def _evaluate_academic(profile, course, resolved_policies=None):
     """Evaluate SSC, HSC, and Bachelor's academic criteria using PASS / FAIL / UNKNOWN."""
     if profile is None:
         return (
@@ -138,7 +156,11 @@ def _evaluate_academic(profile, course):
             True,
         )
 
-    min_ssc, min_hsc, min_bachelor, unknown_equiv_msg = _effective_academic_thresholds(course)
+    resolved = resolved_policies or {}
+    min_ssc, min_hsc, min_bachelor, unknown_equiv_msg = _effective_academic_thresholds(course, resolved_policies=resolved)
+    acad_scope = resolved.get('academic_policy_source_scope') or 'course'
+    acad_prov = next((p for p in resolved.get('provenance_items', []) if p.get('criterion', '').startswith(('Bangladesh', 'SSC', 'Stricter'))), {})
+    acad_tag = f' ({acad_scope} Bangladesh policy)' if acad_scope and acad_scope != 'course' else ''
     has_bachelor = _has_bachelor_background(profile)
     reasons = []
     comparisons = []
@@ -155,73 +177,99 @@ def _evaluate_academic(profile, course):
             'label': "Bachelor's Qualification",
             'required': 'Completed / Pursuing with CGPA & Year',
             'student': 'Not provided',
+            'gap': 'Missing Bachelor qualification',
             'met': False,
         })
 
     if min_ssc is not None:
         verified_academic_checked = True
         met = profile.ssc_gpa >= min_ssc
+        gap_val = (min_ssc - profile.ssc_gpa).quantize(Decimal('0.01'))
         comparisons.append({
-            'label': 'SSC GPA (out of 5.00)',
+            'label': f'SSC GPA (out of 5.00){acad_tag}',
             'required': f'{min_ssc:.2f}',
             'student': f'{profile.ssc_gpa:.2f}',
+            'gap': 'Met' if met else f'-{gap_val:.2f} GPA',
+            'source_url': acad_prov.get('official_source_url') or course.official_source_url,
+            'verification_date': acad_prov.get('verification_date') or (course.verification_date.isoformat() if course.verification_date else ''),
+            'policy_scope': acad_scope,
             'met': met,
         })
         if not met:
             failed = True
-            gap = (min_ssc - profile.ssc_gpa).quantize(Decimal('0.01'))
             reasons.append(
-                f'Required SSC GPA: {min_ssc:.2f} · Your SSC GPA: {profile.ssc_gpa:.2f} · Improvement Required: {gap:.2f}.'
+                f'Required SSC GPA: {min_ssc:.2f}{acad_tag} · Your SSC GPA: {profile.ssc_gpa:.2f} · Improvement Required: {gap_val:.2f}.'
             )
         else:
-            reasons.append(f'SSC GPA {profile.ssc_gpa:.2f} meets the minimum {min_ssc:.2f}.')
+            reasons.append(f'SSC GPA {profile.ssc_gpa:.2f} meets the minimum {min_ssc:.2f}{acad_tag}.')
 
     if min_hsc is not None:
         verified_academic_checked = True
         met = profile.hsc_gpa >= min_hsc
+        gap_val = (min_hsc - profile.hsc_gpa).quantize(Decimal('0.01'))
         comparisons.append({
-            'label': 'HSC GPA (out of 5.00)',
+            'label': f'HSC GPA (out of 5.00){acad_tag}',
             'required': f'{min_hsc:.2f}',
             'student': f'{profile.hsc_gpa:.2f}',
+            'gap': 'Met' if met else f'-{gap_val:.2f} GPA',
+            'source_url': acad_prov.get('official_source_url') or course.official_source_url,
+            'verification_date': acad_prov.get('verification_date') or (course.verification_date.isoformat() if course.verification_date else ''),
+            'policy_scope': acad_scope,
             'met': met,
         })
         if not met:
             failed = True
-            gap = (min_hsc - profile.hsc_gpa).quantize(Decimal('0.01'))
             reasons.append(
-                f'Required HSC GPA: {min_hsc:.2f} · Your HSC GPA: {profile.hsc_gpa:.2f} · Improvement Required: {gap:.2f}.'
+                f'Required HSC GPA: {min_hsc:.2f}{acad_tag} · Your HSC GPA: {profile.hsc_gpa:.2f} · Improvement Required: {gap_val:.2f}.'
             )
         else:
-            reasons.append(f'HSC GPA {profile.hsc_gpa:.2f} meets the minimum {min_hsc:.2f}.')
+            reasons.append(f'HSC GPA {profile.hsc_gpa:.2f} meets the minimum {min_hsc:.2f}{acad_tag}.')
 
     if min_bachelor is not None:
         verified_academic_checked = True
         if has_bachelor:
             met = profile.bachelor_cgpa >= min_bachelor
+            gap_val = (min_bachelor - profile.bachelor_cgpa).quantize(Decimal('0.01'))
             comparisons.append({
-                'label': "Bachelor's CGPA (out of 4.00)",
+                'label': f"Bachelor's CGPA (out of 4.00){acad_tag}",
                 'required': f'{min_bachelor:.2f}',
                 'student': f'{profile.bachelor_cgpa:.2f}',
+                'gap': 'Met' if met else f'-{gap_val:.2f} CGPA',
+                'source_url': acad_prov.get('official_source_url') or course.official_source_url,
+                'verification_date': acad_prov.get('verification_date') or (course.verification_date.isoformat() if course.verification_date else ''),
+                'policy_scope': acad_scope,
                 'met': met,
             })
             if not met:
                 failed = True
-                gap = (min_bachelor - profile.bachelor_cgpa).quantize(Decimal('0.01'))
                 reasons.append(
-                    f"Required Bachelor's CGPA: {min_bachelor:.2f} · Your CGPA: {profile.bachelor_cgpa:.2f} · Improvement Required: {gap:.2f}."
+                    f"Required Bachelor's CGPA: {min_bachelor:.2f}{acad_tag} · Your CGPA: {profile.bachelor_cgpa:.2f} · Improvement Required: {gap_val:.2f}."
                 )
             else:
                 reasons.append(
-                    f"Bachelor's CGPA {profile.bachelor_cgpa:.2f} meets the minimum {min_bachelor:.2f}."
+                    f"Bachelor's CGPA {profile.bachelor_cgpa:.2f} meets the minimum {min_bachelor:.2f}{acad_tag}."
                 )
         elif course.degree_level not in (Course.DEGREE_MASTERS, Course.DEGREE_DOCTORAL):
             failed = True
             reasons.append(f"Minimum Bachelor's CGPA {min_bachelor:.2f} is required.")
 
+    if resolved.get('bd_three_year_bachelor_policy') not in ('', 'unspecified', None):
+        b3_map = {
+            'accepted': '3-year Bachelor accepted for entry.',
+            'accepted_with_masters': "Bangladesh 3-year Bachelor requires a completed Master's; 4-year Honours qualifies directly.",
+            'pathway_required': "Bangladesh 3-year Bachelor requires a Pre-Master's / qualifying pathway; 4-year Honours qualifies directly.",
+            'not_accepted': "Only 4-year Bangladesh Bachelor (Honours) is accepted for direct Master's entry.",
+        }
+        msg_3yr = b3_map.get(resolved['bd_three_year_bachelor_policy'])
+        if msg_3yr:
+            reasons.append(msg_3yr)
+
     if unknown_equiv_msg:
         reasons.append(unknown_equiv_msg)
 
     if failed:
+        if resolved.get('pathway_option'):
+            reasons.append(f"Alternative Pathway: {resolved['pathway_option']}")
         return STATUS_NOT_ELIGIBLE, STATE_FAIL, reasons, comparisons, verified_academic_checked, False
 
     if unknown_equiv_msg or not verified_academic_checked:
@@ -236,22 +284,23 @@ def _evaluate_academic(profile, course):
     return STATUS_ELIGIBLE, STATE_PASS, reasons, comparisons, True, False
 
 
-def _resolve_english_requirements(course):
+def _resolve_english_requirements(course, resolved_policies=None):
     """
-    Resolve program-specific English thresholds first, falling back to verified
-    university-wide EnglishRequirement records only when no course-level threshold exists.
+    Resolve program-specific English thresholds first, then inherited faculty/degree/university
+    UniversityAdmissionPolicy rows, then legacy EnglishRequirement fallback.
     Never converts between IELTS and PTE.
     """
-    req_ielts = course.min_ielts_overall
+    resolved = resolved_policies or {}
+    req_ielts = resolved.get('min_ielts_overall') if resolved.get('min_ielts_overall') is not None else course.min_ielts_overall
     bands = {
-        'listening': course.min_ielts_listening,
-        'reading': course.min_ielts_reading,
-        'writing': course.min_ielts_writing,
-        'speaking': course.min_ielts_speaking,
+        'listening': resolved.get('min_ielts_listening') if resolved.get('min_ielts_listening') is not None else course.min_ielts_listening,
+        'reading': resolved.get('min_ielts_reading') if resolved.get('min_ielts_reading') is not None else course.min_ielts_reading,
+        'writing': resolved.get('min_ielts_writing') if resolved.get('min_ielts_writing') is not None else course.min_ielts_writing,
+        'speaking': resolved.get('min_ielts_speaking') if resolved.get('min_ielts_speaking') is not None else course.min_ielts_speaking,
     }
-    req_pte = course.min_pte_overall
-    pte_notes = course.min_pte_band_notes or ''
-    policy_source = 'course'
+    req_pte = resolved.get('min_pte_overall') if resolved.get('min_pte_overall') is not None else course.min_pte_overall
+    pte_notes = resolved.get('min_pte_band_notes') or course.min_pte_band_notes or ''
+    policy_source = resolved.get('english_policy_source_scope') or ('course' if (course.min_ielts_overall or course.min_pte_overall) else 'course')
 
     if req_ielts is None or req_pte is None:
         uni_eng_rows = getattr(getattr(course, 'university', None), 'prefetched_english_requirements', None)
@@ -259,7 +308,6 @@ def _resolve_english_requirements(course):
             uni_eng_rows = list(course.university.english_requirements.filter(verification_status='VERIFIED'))
         uni_eng_rows = uni_eng_rows or []
 
-        # Prefer course-specific EnglishRequirement rows first, then university-wide scope
         course_rows = [r for r in uni_eng_rows if r.course_id == course.pk]
         uni_rows = [
             r for r in uni_eng_rows
@@ -270,7 +318,6 @@ def _resolve_english_requirements(course):
                 in ('all', 'both', 'university', str(course.degree_level).lower())
             )
         ]
-        # Respect explicit university-wide or degree-level English policy only when course specifies English URL or university publishes a clean uni-wide baseline
         for row in course_rows + uni_rows:
             scope = 'course' if row.course_id == course.pk else 'university'
             if scope == 'university' and not (course.english_requirements_source_url or getattr(course.university, 'english_page_url', '') or getattr(row, 'official_source_url', '')):
@@ -297,13 +344,15 @@ def _resolve_english_requirements(course):
     return req_ielts, bands, req_pte, pte_notes, policy_source
 
 
-def _evaluate_english(profile, course, student_english_bands=None):
+def _evaluate_english(profile, course, student_english_bands=None, resolved_policies=None):
     """
     Evaluate English language proficiency across Scenarios A, B, C, and D with
-    explicit PASS / FAIL / UNKNOWN states and university-wide fallback support.
+    explicit PASS / FAIL / UNKNOWN states and policy-inheritance support.
     """
-    req_ielts, req_bands, req_pte, pte_notes, policy_source = _resolve_english_requirements(course)
-    policy_tag = ' (university-wide official policy)' if policy_source == 'university' else ''
+    req_ielts, req_bands, req_pte, pte_notes, policy_source = _resolve_english_requirements(
+        course, resolved_policies=resolved_policies
+    )
+    policy_tag = f' ({policy_source} official policy)' if policy_source and policy_source != 'course' else ''
 
     if profile is None:
         return STATUS_PROFILE_INCOMPLETE, STATE_UNKNOWN, [NO_ENGLISH_NOTICE], [], False, True
@@ -336,10 +385,13 @@ def _evaluate_english(profile, course, student_english_bands=None):
     if has_ielts:
         if req_ielts is not None:
             met = profile.ielts_overall >= req_ielts
+            gap_ielts = (req_ielts - profile.ielts_overall).quantize(Decimal('0.1'))
             comparisons.append({
                 'label': f'IELTS Overall{policy_tag}',
                 'required': f'{req_ielts:.1f}',
                 'student': f'{profile.ielts_overall:.1f}',
+                'gap': 'Met' if met else f'-{gap_ielts:.1f} IELTS',
+                'policy_scope': policy_source,
                 'met': met,
             })
             if met:
@@ -397,10 +449,13 @@ def _evaluate_english(profile, course, student_english_bands=None):
     if has_pte:
         if req_pte is not None:
             met = profile.pte_overall >= req_pte
+            gap_pte_cmp = int(req_pte) - int(profile.pte_overall)
             comparisons.append({
                 'label': f'PTE Academic Overall{policy_tag}',
                 'required': str(req_pte),
                 'student': str(profile.pte_overall),
+                'gap': 'Met' if met else f'-{gap_pte_cmp} PTE',
+                'policy_scope': policy_source,
                 'met': met,
             })
             if met:
@@ -525,10 +580,9 @@ def _check_subject_prerequisites(profile, course):
 
 def evaluate_course_eligibility(profile, course, scholarships=None, academic_requirements=None, student_english_bands=None):
     """
-    Evaluate preliminary course eligibility using strict PASS / FAIL / UNKNOWN checks
-    and standardized statuses:
-    Meets Verified Criteria, Potential Match, Profile Incomplete,
-    Improvement Required, Requirements Not Met, or University Data Incomplete.
+    Evaluate preliminary course eligibility using strict PASS / FAIL / UNKNOWN checks,
+    resolved university/faculty/degree policies, and standardized statuses:
+    Verified Match, Potential Match, More Information Required, Improvement Required, or Not Eligible.
     """
     acad_reqs = (
         academic_requirements
@@ -538,20 +592,22 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
     if acad_reqs is None:
         acad_reqs = list(course.academic_requirements.all())
 
+    resolved_policies = resolve_effective_course_policies(course)
+
     has_verified_source = bool(
         getattr(course, 'is_verified', False)
         and (getattr(course, 'official_source_url', '') or '').strip()
         and getattr(course, 'verification_date', None) is not None
     )
-    teaching_lang = (getattr(course, 'teaching_language', '') or '').strip()
+    teaching_lang = (resolved_policies.get('teaching_language') or getattr(course, 'teaching_language', '') or '').strip()
     teaching_lang_unknown = teaching_lang in ('', 'Unknown', getattr(Course, 'TEACHING_LANG_UNKNOWN', 'Unknown'))
     non_english_medium = teaching_lang in ('Korean', 'Other', getattr(Course, 'TEACHING_LANG_KOREAN', 'Korean'))
 
     academic_status, academic_state, academic_reasons, academic_comparisons, has_academic_req, acad_missing_data = _evaluate_academic(
-        profile, course
+        profile, course, resolved_policies=resolved_policies
     )
     english_status, english_state, english_reasons, english_comparisons, has_english_req, eng_profile_missing = _evaluate_english(
-        profile, course, student_english_bands=student_english_bands
+        profile, course, student_english_bands=student_english_bands, resolved_policies=resolved_policies
     )
     prereq_state, prereq_missing_label, prereq_reason = _check_subject_prerequisites(profile, course)
     scholarship_status, scholarship_note, scholarship_items = _evaluate_scholarships(
@@ -600,12 +656,6 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
         match_status = 'unverified_source'
         status_label = STATUS_LABELS[STATUS_INSUFFICIENT_INFO]
         result_group = 'verification'
-    elif acad_missing_data or (not has_academic_req and not has_english_req and not subject_match['applies']):
-        overall_status = STATUS_INSUFFICIENT_INFO
-        internal_status = INTERNAL_INSUFFICIENT
-        match_status = MATCH_NEEDS_VERIFICATION
-        status_label = STATUS_LABELS[STATUS_INSUFFICIENT_INFO]
-        result_group = 'verification'
     elif eng_profile_missing or prereq_state == STATE_UNKNOWN or (
         subject_match['applies'] and subj_cat == MATCH_SUBJECT_NOT_PROVIDED
     ):
@@ -619,6 +669,14 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
         overall_status = STATUS_INSUFFICIENT_INFO
         internal_status = INTERNAL_INSUFFICIENT
         match_status = 'teaching_language_unverified' if teaching_lang_unknown else 'non_english_track_verification_required'
+        status_label = STATUS_LABELS[STATUS_INSUFFICIENT_INFO]
+        result_group = 'verification'
+    elif not has_academic_req and not has_english_req and not (
+        subject_match['applies'] and subj_cat in (MATCH_STRONG, MATCH_RELATED, MATCH_POTENTIAL_ADDITIONAL)
+    ):
+        overall_status = STATUS_INSUFFICIENT_INFO
+        internal_status = INTERNAL_INSUFFICIENT
+        match_status = MATCH_NEEDS_VERIFICATION
         status_label = STATUS_LABELS[STATUS_INSUFFICIENT_INFO]
         result_group = 'verification'
     elif academic_state == STATE_PASS and english_state == STATE_PASS:
@@ -670,12 +728,20 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
         )
     if teaching_lang_unknown:
         reasons.append(
-            'Teaching language is not verified on the official course page and is marked Unknown.'
+            'Teaching language is not verified on the official course page or university policy and is marked Unknown.'
         )
     elif non_english_medium:
         reasons.append(
             f'Published teaching language is {teaching_lang}; confirm language-track requirements before applying.'
         )
+    if resolved_policies.get('english_exemptions'):
+        reasons.append(f"Official English exemption note: {resolved_policies['english_exemptions']}")
+    if resolved_policies.get('provenance_items'):
+        for p_item in resolved_policies['provenance_items'][:3]:
+            src_txt = p_item.get('official_source_url') or p_item.get('source_document') or ''
+            reasons.append(
+                f"Inherited {p_item.get('policy_scope')} policy ({p_item.get('criterion')}): {src_txt}".strip()
+            )
     if course.moi_policy in (Course.MOI_ACCEPTED, Course.MOI_CONDITIONAL) and (
         profile is None or not profile.has_english_test
     ):
@@ -796,6 +862,10 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
         'summary': summary,
         'reasons': reasons,
         'comparisons': all_comparisons,
+        'effective_teaching_language': teaching_lang or 'Unknown',
+        'inherited_policies': resolved_policies.get('provenance_items') or [],
+        'pathway_option': resolved_policies.get('pathway_option') or '',
+        'bd_three_year_bachelor_policy': resolved_policies.get('bd_three_year_bachelor_policy') or 'unspecified',
         'is_priority_degree': is_priority_degree,
         'disclaimer': ADMISSION_DISCLAIMER,
     }
