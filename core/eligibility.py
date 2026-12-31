@@ -160,7 +160,8 @@ def _evaluate_academic(profile, course, resolved_policies=None):
     min_ssc, min_hsc, min_bachelor, unknown_equiv_msg = _effective_academic_thresholds(course, resolved_policies=resolved)
     acad_scope = resolved.get('academic_policy_source_scope') or 'course'
     acad_prov = next((p for p in resolved.get('provenance_items', []) if p.get('criterion', '').startswith(('Bangladesh', 'SSC', 'Stricter'))), {})
-    acad_tag = f' ({acad_scope} Bangladesh policy)' if acad_scope and acad_scope != 'course' else ''
+    scope_disp = {'degree_level': 'degree-level', 'university': 'university-wide', 'faculty': 'faculty-level', 'department': 'department-level', 'campus': 'campus-level'}.get(acad_scope, acad_scope)
+    acad_tag = f' ({scope_disp} Bangladesh policy)' if acad_scope and acad_scope != 'course' else ''
     has_bachelor = _has_bachelor_background(profile)
     reasons = []
     comparisons = []
@@ -737,10 +738,12 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
     if resolved_policies.get('english_exemptions'):
         reasons.append(f"Official English exemption note: {resolved_policies['english_exemptions']}")
     if resolved_policies.get('provenance_items'):
+        scope_map = {'degree_level': 'degree-level', 'university': 'university-wide', 'faculty': 'faculty-level', 'department': 'department-level', 'campus': 'campus-level'}
         for p_item in resolved_policies['provenance_items'][:3]:
             src_txt = p_item.get('official_source_url') or p_item.get('source_document') or ''
+            sc_lbl = scope_map.get(p_item.get('policy_scope'), p_item.get('policy_scope'))
             reasons.append(
-                f"Inherited {p_item.get('policy_scope')} policy ({p_item.get('criterion')}): {src_txt}".strip()
+                f"Inherited {sc_lbl} policy ({p_item.get('criterion')}): {src_txt}".strip()
             )
     if course.moi_policy in (Course.MOI_ACCEPTED, Course.MOI_CONDITIONAL) and (
         profile is None or not profile.has_english_test
@@ -863,6 +866,10 @@ def evaluate_course_eligibility(profile, course, scholarships=None, academic_req
         'reasons': reasons,
         'comparisons': all_comparisons,
         'effective_teaching_language': teaching_lang or 'Unknown',
+        'effective_tuition_fee': str(resolved_policies['tuition_annual_fee']) if resolved_policies.get('tuition_annual_fee') is not None else '',
+        'effective_semester_tuition_fee': str(resolved_policies['tuition_semester_fee']) if resolved_policies.get('tuition_semester_fee') is not None else '',
+        'effective_total_program_fee': str(resolved_policies['tuition_total_fee']) if resolved_policies.get('tuition_total_program_fee') is not None else '',
+        'effective_tuition_currency': resolved_policies.get('tuition_currency') or '',
         'inherited_policies': resolved_policies.get('provenance_items') or [],
         'pathway_option': resolved_policies.get('pathway_option') or '',
         'bd_three_year_bachelor_policy': resolved_policies.get('bd_three_year_bachelor_policy') or 'unspecified',

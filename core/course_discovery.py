@@ -96,6 +96,8 @@ NON_PROGRAM_TITLE_MARKERS = (
     'browse courses',
     'campus master plan',
     'campus master plans',
+    'master the unknown',
+    'master your future',
     'master plan',
     'master plans',
     'strategic plan',

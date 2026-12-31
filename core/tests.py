@@ -5377,6 +5377,127 @@ class Phase5PolicyInheritanceAndMatchingTests(TestCase):
         self.assertIn(b'Phase 5', resp.content)
 
 
+class Phase6ConsistencySecurityAndRehearsalTests(TestCase):
+    def setUp(self):
+        self.uk, _ = Country.objects.get_or_create(slug='united-kingdom', defaults={'name': 'United Kingdom', 'is_active': True})
+        self.uni = University.objects.create(
+            country=self.uk,
+            name='Manchester Rehearsal Uni',
+            official_website='https://www.manchester-rehearsal.ac.uk',
+            is_active=True,
+        )
+
+    def test_report_metrics_consistency_and_inferred_language_separation(self):
+        from core.services.policy_engine import get_phase5_policy_metrics
+
+        c_ver = Course.objects.create(
+            university=self.uni,
+            name='MSc Robotics',
+            degree_level=Course.DEGREE_MASTERS,
+            teaching_language='English',
+            official_source_url='https://www.manchester-rehearsal.ac.uk/robotics',
+            verification_date=date.today(),
+            is_verified=True,
+            is_approved=True,
+            is_active=True,
+        )
+        c_unk = Course.objects.create(
+            university=self.uni,
+            name='MSc Data Science',
+            degree_level=Course.DEGREE_MASTERS,
+            teaching_language='Unknown',
+            official_source_url='https://www.manchester-rehearsal.ac.uk/ds',
+            verification_date=date.today(),
+            is_verified=True,
+            is_approved=True,
+            is_active=True,
+        )
+        # Inferred charter policy must NEVER be counted as verified
+        UniversityAdmissionPolicy.objects.create(
+            university=self.uni,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_UNIVERSITY,
+            policy_type=UniversityAdmissionPolicy.TYPE_TEACHING_LANG,
+            degree_level=UniversityAdmissionPolicy.DEGREE_ALL,
+            applicant_country='International',
+            teaching_language='English',
+            verification_status='INFERRED',
+            official_source_url='https://www.manchester-rehearsal.ac.uk/english',
+        )
+        m = get_phase5_policy_metrics()
+        self.assertGreaterEqual(m['total_courses'], 2)
+        self.assertEqual(
+            m['teaching_language_direct_verified']
+            + m['teaching_language_policy_verified']
+            + m['teaching_language_inferred_unverified']
+            + m['teaching_language_unknown'],
+            m['total_courses'],
+        )
+        self.assertEqual(
+            sum(cb['total'] for cb in m['teaching_language_by_country'].values()),
+            m['total_courses'],
+        )
+        self.assertEqual(
+            sum(cb['direct_verified'] + cb['policy_verified'] for cb in m['teaching_language_by_country'].values()),
+            m['teaching_language_covered'],
+        )
+        self.assertGreaterEqual(m['teaching_language_inferred_unverified'], 1)
+
+    def test_marketing_slogan_quarantined_and_health_data_band_downgrade(self):
+        from .course_discovery import validate_academic_program
+
+        ok, _ = validate_academic_program('Master the unknown')
+        self.assertFalse(ok)
+        ok2, _ = validate_academic_program('Master your future')
+        self.assertFalse(ok2)
+
+        # Health Data Science (min band 6.5) must NOT match student with 6.0 writing band
+        c_hd = Course.objects.create(
+            university=self.uni,
+            name='MSc Health Data Science and AI',
+            degree_level=Course.DEGREE_MASTERS,
+            min_ielts_overall=Decimal('6.5'),
+            min_ielts_listening=Decimal('6.5'),
+            min_ielts_reading=Decimal('6.5'),
+            min_ielts_writing=Decimal('6.5'),
+            min_ielts_speaking=Decimal('6.5'),
+            teaching_language='English',
+            official_source_url='https://www.manchester-rehearsal.ac.uk/hds',
+            verification_date=date.today(),
+            is_verified=True,
+            is_approved=True,
+            is_active=True,
+        )
+        prof = StudentProfile.objects.create(
+            first_name='A', last_name='B', mobile='01711223344', email='ab@example.com',
+            ssc_gpa=Decimal('4.80'), ssc_passing_year=2018,
+            hsc_gpa=Decimal('4.70'), hsc_passing_year=2020,
+            bachelor_cgpa=Decimal('3.20'), bachelor_passing_year=2024,
+            bachelor_subject_raw='Computer Science and Engineering',
+            bachelor_subject_normalized='Computer Science',
+            ielts_overall=Decimal('6.5'),
+        )
+        ev = evaluate_course_eligibility(
+            prof,
+            c_hd,
+            student_english_bands={'listening': 6.5, 'reading': 6.5, 'writing': 6.0, 'speaking': 6.5},
+        )
+        self.assertEqual(ev['overall_status'], EligibilityResult.STATUS_NOT_ELIGIBLE)
+
+    def test_profile_session_isolation(self):
+        c1 = Client()
+        c2 = Client()
+        c1.post('/profile/save/?slim=1', {
+            'first_name': 'PrivateOne', 'last_name': 'User', 'mobile': '01755551111', 'email': 'priv1@example.com',
+            'ssc_gpa': '4.80', 'ssc_passing_year': '2018', 'hsc_gpa': '4.70', 'hsc_passing_year': '2020',
+            'ielts_overall': '6.5',
+        })
+        r1 = c1.get('/api/profile/').json()
+        r2 = c2.get('/api/profile/').json()
+        self.assertEqual(r1.get('email'), 'priv1@example.com')
+        self.assertFalse(r2.get('has_profile'))
+
+
+
 
 
 

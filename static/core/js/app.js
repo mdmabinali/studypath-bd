@@ -1110,13 +1110,17 @@ async function renderCourse() {
     ? `<a href="${escapeHtml(engUrl)}" target="_blank" rel="noopener noreferrer">Official English Requirements ↗</a>`
     : '';
 
+  const appLinkRaw = c.application_portal_url || currentUni.application_portal_url || currentUni.admission_website || '';
+  const appLinkClean = /\/accommodation\b/i.test(appLinkRaw) || (c.degree_level === 'bachelors' && /\/masters?\//i.test(appLinkRaw))
+    ? ''
+    : appLinkRaw;
   const sourceLinks = [
     ['Official Course Page', safeHttpUrl(c.official_source_url)],
     ['Official Tuition Fee Page', safeHttpUrl(c.tuition_source_url)],
     ['Official Academic Requirements', safeHttpUrl(c.entry_requirements_source_url)],
     ['Official English Language Requirements', safeHttpUrl(c.english_requirements_source_url)],
     ['Official Scholarship Page', safeHttpUrl(c.scholarship_source_url)],
-    ['Official Application Page', safeHttpUrl(c.application_portal_url || currentUni.application_portal_url || currentUni.admission_website)],
+    ['Official Application Page', safeHttpUrl(appLinkClean)],
     ['Official MOI Policy', safeHttpUrl(c.moi_source_url)]
   ].filter(([, url]) => Boolean(url));
 
@@ -1130,30 +1134,34 @@ async function renderCourse() {
   if (ev) {
     const compareRows = (ev.comparisons || []).length
       ? `
-        <table class="compare-table">
-          <thead>
-            <tr><th>Requirement</th><th>Course Minimum</th><th>Your Profile</th><th>Check</th></tr>
-          </thead>
-          <tbody>
-            ${ev.comparisons.map(row => `
-              <tr>
-                <td>${escapeHtml(row.label)}</td>
-                <td>${escapeHtml(row.required)}</td>
-                <td>${escapeHtml(row.student)}</td>
-                <td>${row.met ? '✓ Meets' : (row.gap ? '✕ ' + escapeHtml(row.gap) : '✕ Below')}</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
+        <div class="compare-table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr><th>Requirement</th><th>Course Minimum</th><th>Your Profile</th><th>Check</th></tr>
+            </thead>
+            <tbody>
+              ${ev.comparisons.map(row => `
+                <tr>
+                  <td>${escapeHtml(row.label)}</td>
+                  <td>${escapeHtml(row.required)}</td>
+                  <td>${escapeHtml(row.student)}</td>
+                  <td>${row.met ? '✓ Meets' : (row.gap ? '✕ ' + escapeHtml(row.gap) : '✕ Below')}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
       `
       : '';
 
     const evSources = (ev.evidence_sources || []).map(u => safeHttpUrl(u)).filter(Boolean);
     const inheritedPols = Array.isArray(ev.inherited_policies) ? ev.inherited_policies : [];
+    const scopePretty = { degree_level: 'degree-level', university: 'university-wide', faculty: 'faculty-level', department: 'department-level', campus: 'campus-level', course: 'course' };
     const inheritedHtml = inheritedPols.length
       ? `<p style="margin:6px 0 0;font-size:12px;color:#4f6180"><strong>Inherited policy evidence:</strong> ${inheritedPols.slice(0, 3).map(p => {
           const pu = safeHttpUrl(p.official_source_url);
-          const lbl = `${p.criterion || p.policy_type} (${p.policy_scope})`;
+          const sc = scopePretty[p.policy_scope] || p.policy_scope;
+          const lbl = `${p.criterion || p.policy_type} (${sc})`;
           return pu ? `<a href="${escapeHtml(pu)}" target="_blank" rel="noopener noreferrer">${escapeHtml(lbl)} ↗</a>` : escapeHtml(lbl);
         }).join(' · ')}</p>`
       : '';
@@ -1209,74 +1217,64 @@ async function renderCourse() {
             ? `${escapeHtml(c.min_gpa_cgpa)}${c.grading_scale ? ' (' + escapeHtml(c.grading_scale) + ')' : ''}`
             : ''));
 
-  const overviewSection = courseSectionHtml('1. Course Overview, Department & Campus', [
-    infoBoxHtml('Degree level', escapeHtml(c.degree_label || levelText())),
-    infoBoxHtml('Teaching language', escapeHtml(c.teaching_language || 'Unknown')),
-    infoBoxHtml('Official course code', c.program_code ? escapeHtml(c.program_code) : ''),
-    infoBoxHtml('Faculty / Department', c.faculty_department ? escapeHtml(c.faculty_department) : ''),
-    infoBoxHtml('Campus location', escapeHtml(c.campus || currentUni.location || '')),
-    infoBoxHtml('Study mode', c.study_mode ? escapeHtml(c.study_mode) : ''),
-    infoBoxHtml('Course description', c.course_overview ? escapeHtml(c.course_overview) : '', true)
-  ]);
-
-  const tuitionSection = courseSectionHtml('2. International Tuition Fee', [
-    infoBoxHtml('International student tuition fee', annualFeeText),
-    infoBoxHtml('Semester tuition fee', semesterFeeText),
-    infoBoxHtml('Total program fee (separate)', totalFeeText),
-    infoBoxHtml('Application fee', appFeeText),
-    infoBoxHtml('Initial deposit', depositText),
-    infoBoxHtml('Additional mandatory fees', mandatoryFeesText),
-    infoBoxHtml('Official fee source', tuitionLinkHtml)
-  ]);
-
-  const scholarshipSection = courseSectionHtml('3. Scholarship Details', scholarshipItemsHtml, true);
-
-  const acadBoxes = [
-    minResultText || c.academic_background_requirements || c.subject_prerequisites || c.additional_requirements
-      ? infoBoxHtml('Required academic qualification', escapeHtml(requiredQualification))
-      : '',
-    infoBoxHtml('Minimum academic result', minResultText),
-    infoBoxHtml('Required academic background', c.academic_background_requirements ? escapeHtml(c.academic_background_requirements) : ''),
-    infoBoxHtml('Subject prerequisites', c.subject_prerequisites ? escapeHtml(c.subject_prerequisites) : ''),
-    infoBoxHtml('Additional admission requirements', c.additional_requirements ? escapeHtml(c.additional_requirements) : '', true)
+  const rawSections = [
+    ['Course Overview, Department & Campus', [
+      infoBoxHtml('Degree level', escapeHtml(c.degree_label || levelText())),
+      infoBoxHtml('Teaching language', escapeHtml(c.teaching_language || 'Unknown')),
+      infoBoxHtml('Official course code', c.program_code ? escapeHtml(c.program_code) : ''),
+      infoBoxHtml('Faculty / Department', c.faculty_department ? escapeHtml(c.faculty_department) : ''),
+      infoBoxHtml('Campus location', escapeHtml(c.campus || currentUni.location || '')),
+      infoBoxHtml('Study mode', c.study_mode ? escapeHtml(c.study_mode) : ''),
+      infoBoxHtml('Course description', c.course_overview ? escapeHtml(c.course_overview) : '', true)
+    ], false],
+    ['International Tuition Fee', [
+      infoBoxHtml('International student tuition fee', annualFeeText),
+      infoBoxHtml('Semester tuition fee', semesterFeeText),
+      infoBoxHtml('Total program fee (separate)', totalFeeText),
+      infoBoxHtml('Application fee', appFeeText),
+      infoBoxHtml('Initial deposit', depositText),
+      infoBoxHtml('Additional mandatory fees', mandatoryFeesText),
+      infoBoxHtml('Official fee source', tuitionLinkHtml)
+    ], false],
+    ['Scholarship Details', scholarshipItemsHtml, true],
+    ['Academic Eligibility', [
+      minResultText || c.academic_background_requirements || c.subject_prerequisites || c.additional_requirements
+        ? infoBoxHtml('Required academic qualification', escapeHtml(requiredQualification))
+        : '',
+      infoBoxHtml('Minimum academic result', minResultText),
+      infoBoxHtml('Required academic background', c.academic_background_requirements ? escapeHtml(c.academic_background_requirements) : ''),
+      infoBoxHtml('Subject prerequisites', c.subject_prerequisites ? escapeHtml(c.subject_prerequisites) : ''),
+      infoBoxHtml('Additional admission requirements', c.additional_requirements ? escapeHtml(c.additional_requirements) : '', true)
+    ], false],
+    ['IELTS Requirements', ieltsFormatted ? [
+      infoBoxHtml('IELTS overall & individual bands', ieltsFormatted),
+      infoBoxHtml('Accepted IELTS test type', c.ielts_test_type ? escapeHtml(c.ielts_test_type) : ''),
+      infoBoxHtml('Official source link', engSourceHtml, true)
+    ] : [], false],
+    ['PTE Requirements', pteFormatted ? [
+      infoBoxHtml('PTE Academic overall & component requirements', pteFormatted),
+      infoBoxHtml('Official source link', engSourceHtml)
+    ] : [], false],
+    ['Medium of Instruction (MOI) Policy', hasVerifiedMoi ? [
+      infoBoxHtml('MOI policy & verification', moiHtml, true)
+    ] : [], false],
+    ['Duration, Intake and Deadlines', [
+      infoBoxHtml('Available intakes', c.intake ? escapeHtml(c.intake) : ''),
+      infoBoxHtml('Course duration & study mode', [c.duration, c.study_mode].filter(Boolean).map(escapeHtml).join(' · ')),
+      infoBoxHtml('Application opening date', c.application_opening_date ? escapeHtml(c.application_opening_date) : ''),
+      infoBoxHtml('Application deadline', c.application_deadline ? escapeHtml(c.application_deadline) : '')
+    ], false],
+    ['Official Course, Admission, Fee and Application Links', sourceChipsHtml, true],
+    ['Last Verified Date', `<p class="secondary" style="font-size:13px;margin:0">${verifiedDisplay ? 'Last verified on ' + escapeHtml(verifiedDisplay) : 'Not yet verified from an official course source.'}</p>`, true]
   ];
-  const academicSection = courseSectionHtml('4. Academic Eligibility', acadBoxes);
 
-  const ieltsSection = ieltsFormatted
-    ? courseSectionHtml('5. IELTS Requirements', [
-        infoBoxHtml('IELTS overall & individual bands', ieltsFormatted),
-        infoBoxHtml('Accepted IELTS test type', c.ielts_test_type ? escapeHtml(c.ielts_test_type) : ''),
-        infoBoxHtml('Official source link', engSourceHtml, true)
-      ])
-    : '';
-
-  const pteSection = pteFormatted
-    ? courseSectionHtml('6. PTE Requirements', [
-        infoBoxHtml('PTE Academic overall & component requirements', pteFormatted),
-        infoBoxHtml('Official source link', engSourceHtml)
-      ])
-    : '';
-
-  const moiSection = hasVerifiedMoi
-    ? courseSectionHtml('Medium of Instruction (MOI) Policy', [
-        infoBoxHtml('MOI policy & verification', moiHtml, true)
-      ])
-    : '';
-
-  const durationModeText = [c.duration, c.study_mode].filter(Boolean).map(escapeHtml).join(' · ');
-  const intakeSection = courseSectionHtml('7. Duration, Intake and Deadlines', [
-    infoBoxHtml('Available intakes', c.intake ? escapeHtml(c.intake) : ''),
-    infoBoxHtml('Course duration & study mode', durationModeText),
-    infoBoxHtml('Application opening date', c.application_opening_date ? escapeHtml(c.application_opening_date) : ''),
-    infoBoxHtml('Application deadline', c.application_deadline ? escapeHtml(c.application_deadline) : '')
-  ]);
-
-  const sourcesSection = courseSectionHtml('8. Official Course, Admission, Fee and Application Links', sourceChipsHtml, true);
-  const verifiedSection = courseSectionHtml(
-    '9. Last Verified Date',
-    `<p class="secondary" style="font-size:13px;margin:0">${verifiedDisplay ? 'Last verified on ' + escapeHtml(verifiedDisplay) : 'Not yet verified from an official course source.'}</p>`,
-    true
-  );
+  let secNum = 0;
+  const renderedSectionsHtml = rawSections.map(([secTitle, content, rawMode]) => {
+    const cleaned = Array.isArray(content) ? content.filter(Boolean).join('') : (content || '');
+    if (!cleaned) return '';
+    secNum += 1;
+    return courseSectionHtml(`${secNum}. ${secTitle}`, cleaned, true);
+  }).filter(Boolean).join('');
 
   get('coursePanel').innerHTML = `
     <div class="eyebrow">${escapeHtml(levelText().toUpperCase())} COURSE OVERVIEW</div>
@@ -1285,16 +1283,7 @@ async function renderCourse() {
 
     ${levelNote()}
     ${eligibilityHtml}
-    ${overviewSection}
-    ${tuitionSection}
-    ${scholarshipSection}
-    ${academicSection}
-    ${ieltsSection}
-    ${pteSection}
-    ${moiSection}
-    ${intakeSection}
-    ${sourcesSection}
-    ${verifiedSection}
+    ${renderedSectionsHtml}
 
     <div class="disclaimer" style="margin-top:18px">${escapeHtml(DEFAULT_ADMISSION_DISCLAIMER)} Always verify final details directly on the official university website.</div>
     <button class="primary" style="margin-top:20px" onclick="go('countries')">Explore other opportunities ↗</button>

@@ -10,16 +10,23 @@ from django.db import connection, models, transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 
+from core.course_discovery import resolve_field_policy
 from core.models import (
     AcademicRequirement,
     Campus,
     Country,
     CountryDiscoveryCoverage,
     Course,
+    EnglishRequirement,
     FieldProvenance,
+    MoiPolicy,
+    POLICY_LOCKED,
     Scholarship,
     SubjectTaxonomy,
+    SyncSettings,
+    TuitionFee,
     University,
+    UniversityAdmissionPolicy,
     UniversityAlias,
     UniversityRanking,
 )
@@ -58,9 +65,19 @@ class Command(BaseCommand):
             default=str(Path(settings.BASE_DIR) / 'db.sqlite3'),
             help='Path to local SQLite database file.',
         )
+        parser.add_argument(
+            '--dry-run',
+            action='store_true',
+            help='Run full sync inside a rolled-back transaction without persisting changes.',
+        )
+        parser.add_argument(
+            '--rehearsal',
+            action='store_true',
+            help='Allow running against a non-Postgres isolated rehearsal DB for migration testing.',
+        )
 
     def handle(self, *args, **options):
-        if connection.vendor != 'postgresql':
+        if connection.vendor != 'postgresql' and not options['rehearsal']:
             raise CommandError(
                 f'Active default database is {connection.vendor}; point DATABASE_URL to PostgreSQL before running.'
             )
@@ -270,8 +287,11 @@ class Command(BaseCommand):
                     create_src_ids.append(r['id'])
                 else:
                     seen_pg_ids.add(match.pk)
+                    sync_cfg = SyncSettings.get_solo()
                     for col, v in vals.items():
                         if col != 'university':
+                            if resolve_field_policy(match, col, sync_settings=sync_cfg)[0] == POLICY_LOCKED:
+                                continue
                             setattr(match, col, v)
                     to_update.append(match)
                     course_id_map[r['id']] = match
@@ -408,10 +428,89 @@ class Command(BaseCommand):
             if prov_create:
                 FieldProvenance.objects.bulk_create(prov_create, batch_size=250)
 
+            # 9. UniversityAdmissionPolicy (Phase 5/6) — respect is_locked on existing policies
+            pol_fields = [
+                f for f in UniversityAdmissionPolicy._meta.fields
+                if f.name not in ('id', 'university', 'faculty', 'campus', 'created_at', 'updated_at')
+            ]
+            pol_existing = {
+                (p.university_id, p.policy_scope, p.policy_type, p.degree_level, p.applicant_country, p.faculty_name, p.department_name): p
+                for p in UniversityAdmissionPolicy.objects.all()
+            }
+            pol_created, pol_updated, pol_locked_skipped = 0, 0, 0
+            for r in fetch_rows('core_universityadmissionpolicy'):
+                u_obj = uni_id_map.get(r['university_id'])
+                if not u_obj:
+                    continue
+                key = (
+                    u_obj.pk,
+                    r['policy_scope'],
+                    r['policy_type'],
+                    r['degree_level'],
+                    r['applicant_country'],
+                    r.get('faculty_name', ''),
+                    r.get('department_name', ''),
+                )
+                ex_pol = pol_existing.get(key)
+                if ex_pol and ex_pol.is_locked:
+                    pol_locked_skipped += 1
+                    continue
+                defaults = {f.name: _coerce_row_value(f, r[f.name]) for f in pol_fields if f.name in r}
+                if ex_pol is None:
+                    UniversityAdmissionPolicy.objects.create(university=u_obj, **defaults)
+                    pol_created += 1
+                else:
+                    for k, v in defaults.items():
+                        setattr(ex_pol, k, v)
+                    ex_pol.save()
+                    pol_updated += 1
+
+            # 10. Verified University/Course EnglishRequirement & MoiPolicy (without overwriting manual locks)
+            eng_existing = {
+                (e.university_id, e.course_id, e.test_type, e.applicant_country)
+                for e in EnglishRequirement.objects.all()
+            }
+            eng_create = []
+            for r in fetch_rows('core_englishrequirement'):
+                u_obj = uni_id_map.get(r['university_id'])
+                if not u_obj:
+                    continue
+                c_obj = course_id_map.get(r.get('course_id')) if r.get('course_id') else None
+                cid = c_obj.pk if c_obj else None
+                key = (u_obj.pk, cid, r['test_type'], r.get('applicant_country', 'International'))
+                if key not in eng_existing:
+                    eng_existing.add(key)
+                    eng_create.append(
+                        EnglishRequirement(
+                            university=u_obj,
+                            course=c_obj,
+                            applicant_country=r.get('applicant_country', 'International'),
+                            test_type=r['test_type'],
+                            minimum_overall_score=r.get('minimum_overall_score'),
+                            listening_requirement=r.get('listening_requirement'),
+                            reading_requirement=r.get('reading_requirement'),
+                            writing_requirement=r.get('writing_requirement'),
+                            speaking_requirement=r.get('speaking_requirement'),
+                            other_requirements=r.get('other_requirements', ''),
+                            requirement_scope=r.get('requirement_scope', 'course'),
+                            official_source_url=r.get('official_source_url', ''),
+                            supporting_text=r.get('supporting_text', ''),
+                            verification_status=r.get('verification_status', 'VERIFIED'),
+                        )
+                    )
+            if eng_create:
+                EnglishRequirement.objects.bulk_create(eng_create, batch_size=250)
+
+            if options['dry_run']:
+                transaction.set_rollback(True)
+
             self.stdout.write(
                 self.style.SUCCESS(
-                    f'Catalog sync complete: {len(uni_id_map)} unis, {len(course_id_map)} courses, '
-                    f'{len(acad_create) + len(acad_update)} academic rules, {len(prov_create)} new provenance rows.'
+                    f'Catalog sync {"(DRY-RUN ROLLED BACK) " if options["dry_run"] else ""}complete: '
+                    f'{len(uni_id_map)} unis, {len(course_id_map)} courses, '
+                    f'{len(acad_create) + len(acad_update)} academic rules, '
+                    f'{pol_created} created / {pol_updated} updated / {pol_locked_skipped} locked admission policies, '
+                    f'{len(eng_create)} new english reqs, {len(prov_create)} new provenance rows.'
                 )
             )
         src.close()

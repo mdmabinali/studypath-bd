@@ -962,6 +962,8 @@ button {
     transform: scale(.82);
     transform-origin: center top;
     height: 285px;
+    margin-top: 26px;
+    overflow: hidden;
   }
 
   .countries,
@@ -1477,6 +1479,20 @@ button {
 
   #home .hero {
     padding-top: 25px;
+  }
+
+  #home .viz {
+    margin-top: 36px;
+    height: 315px;
+    overflow: hidden;
+  }
+
+  #home .floatcard.chip1 {
+    top: 20px;
+  }
+
+  #home .floatcard.center {
+    top: 56px;
   }
 
   #form .formcard {
@@ -2017,6 +2033,10 @@ button {
   margin: 18px 0;
   border: 1px solid #e0e8f8;
   background: #f8fbff;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 .elig-reasons {
@@ -2027,11 +2047,44 @@ button {
   color: #314568;
 }
 
+.elig-reasons li,
+.elig-panel p,
+.elig-panel a {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.compare-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
 .compare-table {
   width: 100%;
   border-collapse: collapse;
   margin-top: 12px;
   font-size: 12.5px;
+}
+
+@media (max-width: 560px) {
+  .elig-panel {
+    padding: 14px 12px;
+  }
+
+  .compare-table {
+    table-layout: fixed;
+    width: 100%;
+  }
+
+  .compare-table th,
+  .compare-table td {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    padding: 5px 4px;
+    font-size: 10.5px;
+  }
 }
 
 .compare-table th,

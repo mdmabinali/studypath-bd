@@ -249,15 +249,35 @@ def _serialize_course(course, university_scholarships=None, eligibility=None):
             if eligibility and (not course.teaching_language or course.teaching_language == 'Unknown')
             else (course.teaching_language or 'Unknown')
         ),
-        'tuition_fee': f'{course.tuition_fee:,.2f}' if course.tuition_fee is not None else '',
-        'semester_tuition_fee': (
-            f'{course.semester_tuition_fee:,.2f}' if course.semester_tuition_fee is not None else ''
+        'tuition_fee': (
+            f'{course.tuition_fee:,.2f}'
+            if course.tuition_fee is not None
+            else (
+                f"{Decimal(eligibility['effective_tuition_fee']):,.2f}"
+                if eligibility and eligibility.get('effective_tuition_fee')
+                else ''
+            )
         ),
-        'currency': course.currency,
+        'semester_tuition_fee': (
+            f'{course.semester_tuition_fee:,.2f}'
+            if course.semester_tuition_fee is not None
+            else (
+                f"{Decimal(eligibility['effective_semester_tuition_fee']):,.2f}"
+                if eligibility and eligibility.get('effective_semester_tuition_fee')
+                else ''
+            )
+        ),
+        'currency': course.currency or (eligibility.get('effective_tuition_currency', '') if eligibility else ''),
         'tuition_academic_year': course.tuition_academic_year,
         'tuition_fee_period': course.tuition_fee_period,
         'total_program_fee': (
-            f'{course.total_program_fee:,.2f}' if course.total_program_fee is not None else ''
+            f'{course.total_program_fee:,.2f}'
+            if course.total_program_fee is not None
+            else (
+                f"{Decimal(eligibility['effective_total_program_fee']):,.2f}"
+                if eligibility and eligibility.get('effective_total_program_fee')
+                else ''
+            )
         ),
         'additional_mandatory_fees': course.additional_mandatory_fees,
         'application_fee': course.application_fee,

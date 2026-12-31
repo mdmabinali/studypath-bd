@@ -24,10 +24,8 @@ IS_VERCEL = os.environ.get('VERCEL') == '1' or bool(os.environ.get('VERCEL_ENV')
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get(
-    'DJANGO_SECRET_KEY',
-    'django-insecure-)l6+!x55gv@a0a+w*h5xz=@g_v25cu2ysneksb#l$w#s8z6@cp',
-)
+_INSECURE_DEV_SECRET = 'django-insecure-)l6+!x55gv@a0a+w*h5xz=@g_v25cu2ysneksb#l$w#s8z6@cp'
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY') or _INSECURE_DEV_SECRET
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DJANGO_DEBUG', 'False' if IS_VERCEL else 'True').lower() in {
@@ -35,6 +33,8 @@ DEBUG = os.environ.get('DJANGO_DEBUG', 'False' if IS_VERCEL else 'True').lower()
     'true',
     'yes',
 }
+if not DEBUG and IS_VERCEL and SECRET_KEY == _INSECURE_DEV_SECRET:
+    raise RuntimeError('DJANGO_SECRET_KEY environment variable must be set when running in Vercel production.')
 
 ALLOWED_HOSTS = ['127.0.0.1', 'localhost', '.vercel.app', '.vercel.live']
 if os.environ.get('VERCEL_URL'):
@@ -171,8 +171,17 @@ WHITENOISE_USE_FINDERS = True
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-# Session security defaults made explicit for visitor profile isolation
+# Session & transport security hardening (automatic when DEBUG=False / production)
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = 'Lax'
-SESSION_COOKIE_SECURE = IS_VERCEL
-CSRF_COOKIE_SECURE = IS_VERCEL
+CSRF_COOKIE_SAMESITE = 'Lax'
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
+_PROD_HTTPS = (not DEBUG) and (IS_VERCEL or os.environ.get('DJANGO_FORCE_HTTPS') == '1')
+SESSION_COOKIE_SECURE = _PROD_HTTPS
+CSRF_COOKIE_SECURE = _PROD_HTTPS
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SECURE_SSL_REDIRECT = _PROD_HTTPS
+SECURE_HSTS_SECONDS = 31536000 if _PROD_HTTPS else 0
+SECURE_HSTS_INCLUDE_SUBDOMAINS = _PROD_HTTPS
+SECURE_HSTS_PRELOAD = _PROD_HTTPS

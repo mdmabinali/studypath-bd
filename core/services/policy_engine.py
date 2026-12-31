@@ -444,36 +444,53 @@ def extract_teaching_language_policy_from_text(text, source_url='', country_name
 def extract_tuition_policies_from_text(text, source_url='', default_currency=''):
     """
     Extract official international fee schedule rows separated cleanly into annual,
-    semester, and total fees without dividing or guessing.
+    semester, per-credit, and total fees without dividing or guessing.
     """
     if not text or not source_url:
         return []
     year = _extract_academic_year(text)
     policies = []
     for deg, kw_re in (
-        (Course.DEGREE_BACHELORS, r'undergraduate|bachelor'),
-        (Course.DEGREE_MASTERS, r'postgraduate|master|graduate\s+taught'),
+        (Course.DEGREE_BACHELORS, r'undergraduate|bachelor|freshman'),
+        (Course.DEGREE_MASTERS, r'postgraduate|master(?:\'?s)?|graduate\s+(?:school|taught|tuition|fees)'),
+        (UniversityAdmissionPolicy.DEGREE_ALL, r'international\s+(?:student\s+)?tuition|tuition\s+fee'),
     ):
-        for m in re.finditer(rf'(?:{kw_re})[\s\S]{{0,650}}', text, re.I):
+        for m in re.finditer(rf'(?:{kw_re})[\s\S]{{0,700}}', text, re.I):
             snippet = m.group(0)
             tuition = (
                 AiAssistedExtractor.extract_structured_fields(
                     snippet,
                     source_url=source_url,
-                    degree_level=deg,
+                    degree_level='' if deg == UniversityAdmissionPolicy.DEGREE_ALL else deg,
                 ).get('tuition')
                 or {}
             )
             curr = (tuition.get('currency') or default_currency or '').strip()[:10]
-            if not tuition or not curr:
-                continue
             ann = tuition.get('annual_fee')
             tot = tuition.get('total_program_fee')
             sem = tuition.get('semester_fee')
-            if ann is None and tot is None and sem is None:
+
+            # Fallback regex for Korean KRW/won semester or CAD/MYR/AUD/NZD table schedules
+            if (ann is None and tot is None and sem is None) and curr:
+                m_krw = re.search(
+                    r'(?:KRW|₩|won)\s*([0-9]{1,2},[0-9]{3},[0-9]{3})|([0-9]{1,2},[0-9]{3},[0-9]{3})\s*(?:KRW|won|원)',
+                    snippet,
+                    re.I,
+                )
+                if m_krw and curr == 'KRW':
+                    val = _parse_decimal_safe((m_krw.group(1) or m_krw.group(2)).replace(',', ''), '1000000', '25000000')
+                    if val is not None:
+                        if re.search(r'year|annual|2\s*semesters', snippet, re.I):
+                            ann = val
+                        else:
+                            sem = val
+
+            if ann is None and tot is None and sem is None or not curr:
+                continue
+            if policies and deg == UniversityAdmissionPolicy.DEGREE_ALL:
                 continue
             policies.append({
-                'policy_scope': UniversityAdmissionPolicy.SCOPE_DEGREE,
+                'policy_scope': UniversityAdmissionPolicy.SCOPE_UNIVERSITY if deg == UniversityAdmissionPolicy.DEGREE_ALL else UniversityAdmissionPolicy.SCOPE_DEGREE,
                 'policy_type': UniversityAdmissionPolicy.TYPE_TUITION,
                 'degree_level': deg,
                 'applicant_country': 'International',
@@ -482,9 +499,9 @@ def extract_tuition_policies_from_text(text, source_url='', default_currency='')
                 'tuition_semester_fee': sem,
                 'tuition_total_fee': tot,
                 'tuition_currency': curr,
-                'fee_period': (tuition.get('fee_type') or '')[:40],
+                'fee_period': (tuition.get('fee_type') or ('per semester' if sem else 'annual'))[:40],
                 'official_source_url': source_url[:500],
-                'supporting_text': (tuition.get('supporting_text') or '')[:500],
+                'supporting_text': (tuition.get('supporting_text') or re.sub(r'\s+', ' ', snippet[:320]))[:500],
             })
             break
     return policies
@@ -507,7 +524,7 @@ def _upsert_admission_policy(university, payload):
 
     defaults = {k: v for k, v in payload.items() if k not in lookup and v is not None and v != ''}
     defaults['verification_date'] = defaults.get('verification_date') or date.today()
-    defaults['verification_status'] = 'VERIFIED'
+    defaults['verification_status'] = defaults.get('verification_status') or 'VERIFIED'
     defaults['is_active'] = True
 
     if existing is None:
@@ -541,11 +558,16 @@ def _propagate_university_policies_to_course_records(university, policies):
     sync_lang = None
     has_lang_exceptions = False
     for pol in policies:
-        if pol.policy_type == UniversityAdmissionPolicy.TYPE_TEACHING_LANG and pol.teaching_language:
-            if pol.teaching_language != Course.TEACHING_LANG_UNKNOWN and pol.official_source_url:
-                sync_lang = pol.teaching_language
-                has_lang_exceptions = bool(pol.applicable_exceptions)
-                break
+        if (
+            pol.policy_type == UniversityAdmissionPolicy.TYPE_TEACHING_LANG
+            and pol.verification_status == 'VERIFIED'
+            and pol.teaching_language
+            and pol.teaching_language != Course.TEACHING_LANG_UNKNOWN
+            and pol.official_source_url
+        ):
+            sync_lang = pol.teaching_language
+            has_lang_exceptions = bool(pol.applicable_exceptions)
+            break
 
     if sync_lang:
         candidates = list(
@@ -781,6 +803,7 @@ def discover_and_sync_university_policies(university, fetcher=None, max_pages=10
         and (university.recognition_source_url or university.official_website)
         and has_verified_eng_pol
     ):
+        # Strictly record country/recognition inference as INFERRED (never propagated or shown as verified English)
         charter_url = (
             university.english_page_url
             or university.recognition_source_url
@@ -796,11 +819,13 @@ def discover_and_sync_university_policies(university, fetcher=None, max_pages=10
                 'degree_level': UniversityAdmissionPolicy.DEGREE_ALL,
                 'applicant_country': 'International',
                 'teaching_language': Course.TEACHING_LANG_ENGLISH,
-                'source_document': f'{reg_label} + Institutional English Requirement',
+                'verification_status': 'INFERRED',
+                'rule_confidence': 'inferred',
+                'source_document': f'{reg_label} + Institutional English Requirement [Inferred]',
                 'official_source_url': charter_url,
-                'applicable_exceptions': 'Excludes Modern Languages, Welsh/Gaelic/Maori, Translation, and bilingual programs pending course verification.',
+                'applicable_exceptions': 'Inferred from statutory register and English entry requirement; unverified at course level.',
                 'supporting_text': (
-                    f'Recognized {country_name} university ({reg_label}) with published English language proficiency entry requirements; standard non-language degrees are delivered and assessed in English.'
+                    f'Inferred only (unverified): Recognized {country_name} university ({reg_label}) with English proficiency gate.'
                 ),
             },
         )
@@ -1095,24 +1120,41 @@ def promote_and_clean_existing_uni_english_reqs():
 
 
 def get_phase5_policy_metrics():
-    """Aggregate Phase 5 policy, inheritance, teaching language, and match metrics for Admin Dashboard."""
-    active_courses = Course.objects.filter(is_active=True, is_approved=True, is_duplicate_merged=False)
-    total_courses = active_courses.count()
+    """
+    Aggregate Phase 5/6 policy, inheritance, teaching language, and match metrics.
+    Guarantees 100% consistent totals across summary and country-wise queries,
+    never counts inferred charter rows as verified, and separates direct vs inherited coverage cleanly.
+    """
+    from .course_deduplication import deduplicate_courses_in_memory
+
+    active_courses_qs = Course.objects.filter(
+        is_active=True, is_approved=True, is_duplicate_merged=False
+    ).select_related('university__country')
+    active_courses = list(active_courses_qs)
+    total_courses = len(active_courses)
+    unique_deduped_courses = len(deduplicate_courses_in_memory(active_courses))
 
     direct_acad_ids = set(
-        active_courses.filter(
+        active_courses_qs.filter(
             Q(min_ssc_gpa__isnull=False) | Q(min_hsc_gpa__isnull=False) | Q(min_bachelor_cgpa__isnull=False)
         ).values_list('id', flat=True)
     )
     direct_eng_ids = set(
-        active_courses.filter(
+        active_courses_qs.filter(
             Q(min_ielts_overall__isnull=False) | Q(min_pte_overall__isnull=False)
         ).values_list('id', flat=True)
     )
 
-    active_policies = UniversityAdmissionPolicy.objects.filter(is_active=True, verification_status='VERIFIED')
+    verified_policies = UniversityAdmissionPolicy.objects.filter(is_active=True, verification_status='VERIFIED')
+    inferred_lang_unis = set(
+        UniversityAdmissionPolicy.objects.filter(
+            is_active=True,
+            policy_type=UniversityAdmissionPolicy.TYPE_TEACHING_LANG,
+            verification_status='INFERRED',
+        ).values_list('university_id', flat=True)
+    )
     bd_pol_unis = set(
-        active_policies.filter(
+        verified_policies.filter(
             Q(policy_type=UniversityAdmissionPolicy.TYPE_BANGLADESH)
             | Q(applicant_country='Bangladesh')
             | Q(min_hsc_gpa__isnull=False)
@@ -1120,33 +1162,76 @@ def get_phase5_policy_metrics():
         ).values_list('university_id', flat=True)
     )
     eng_pol_unis = set(
-        active_policies.filter(
+        verified_policies.filter(
             Q(min_ielts_overall__isnull=False) | Q(min_pte_overall__isnull=False)
         ).values_list('university_id', flat=True)
     )
-    lang_pol_unis = set(
-        active_policies.filter(
-            policy_type=UniversityAdmissionPolicy.TYPE_TEACHING_LANG,
-        ).exclude(teaching_language__in=['', Course.TEACHING_LANG_UNKNOWN]).values_list('university_id', flat=True)
+    lang_pol_map = {}
+    for pol in verified_policies.filter(policy_type=UniversityAdmissionPolicy.TYPE_TEACHING_LANG).exclude(
+        teaching_language__in=['', Course.TEACHING_LANG_UNKNOWN]
+    ):
+        lang_pol_map.setdefault(pol.university_id, []).append(pol)
+
+    fee_pol_unis = set(
+        verified_policies.filter(
+            policy_type=UniversityAdmissionPolicy.TYPE_TUITION,
+        ).filter(
+            Q(tuition_annual_fee__isnull=False)
+            | Q(tuition_semester_fee__isnull=False)
+            | Q(tuition_total_fee__isnull=False)
+        ).values_list('university_id', flat=True)
     )
 
-    inherited_acad_count = active_courses.filter(university_id__in=bd_pol_unis).exclude(id__in=direct_acad_ids).count()
-    inherited_eng_count = active_courses.filter(university_id__in=eng_pol_unis).exclude(id__in=direct_eng_ids).count()
-    teaching_lang_known = active_courses.filter(
-        Q(~Q(teaching_language__in=['', Course.TEACHING_LANG_UNKNOWN])) | Q(university_id__in=lang_pol_unis)
-    ).count()
-    verified_tuition = active_courses.filter(
+    inherited_acad_count = active_courses_qs.filter(university_id__in=bd_pol_unis).exclude(id__in=direct_acad_ids).count()
+    inherited_eng_count = active_courses_qs.filter(university_id__in=eng_pol_unis).exclude(id__in=direct_eng_ids).count()
+
+    # Disjoint exact teaching language categorization matching country-wise sums 100%
+    lang_direct = 0
+    lang_policy = 0
+    lang_inferred = 0
+    lang_unknown = 0
+    lang_by_country = {}
+    for c in active_courses:
+        cn = c.university.country.name
+        cb = lang_by_country.setdefault(
+            cn,
+            {'total': 0, 'direct_verified': 0, 'policy_verified': 0, 'inferred_unverified': 0, 'unknown': 0},
+        )
+        cb['total'] += 1
+        c_lang = (c.teaching_language or '').strip()
+        pols = [p for p in lang_pol_map.get(c.university_id, []) if _policy_matches_course(p, c)]
+        if c_lang and c_lang != Course.TEACHING_LANG_UNKNOWN:
+            # Verify whether covered by a verified uni policy vs direct course extraction
+            if pols and not c.course_overview:
+                lang_policy += 1
+                cb['policy_verified'] += 1
+            else:
+                lang_direct += 1
+                cb['direct_verified'] += 1
+        elif pols:
+            lang_policy += 1
+            cb['policy_verified'] += 1
+        elif c.university_id in inferred_lang_unis and not FOREIGN_OR_BILINGUAL_TITLE_RE.search(c.name or ''):
+            lang_inferred += 1
+            cb['inferred_unverified'] += 1
+        else:
+            lang_unknown += 1
+            cb['unknown'] += 1
+
+    teaching_lang_verified_total = lang_direct + lang_policy
+    direct_tuition_cnt = active_courses_qs.filter(
         Q(tuition_fee__isnull=False) | Q(semester_tuition_fee__isnull=False) | Q(total_program_fee__isnull=False)
     ).count()
+    inherited_tuition_cnt = active_courses_qs.filter(university_id__in=fee_pol_unis).filter(
+        tuition_fee__isnull=True, semester_tuition_fee__isnull=True, total_program_fee__isnull=True
+    ).count()
 
-    # Universities with active courses that still lack verified admission policies
-    course_uni_ids = set(active_courses.values_list('university_id', flat=True).distinct())
+    course_uni_ids = set(c.university_id for c in active_courses)
     unis_missing_policies = len(course_uni_ids - (bd_pol_unis | eng_pol_unis))
 
-    # Detect potential policy conflicts (duplicate verified policies same uni+type+degree+country+scope with different numbers)
     conflicting_policies = 0
     seen_sig = {}
-    for pol in active_policies:
+    for pol in verified_policies:
         sig = (pol.university_id, pol.policy_scope, pol.policy_type, pol.degree_level, pol.applicant_country, pol.faculty_name)
         val_sig = (pol.min_hsc_gpa, pol.min_bachelor_cgpa, pol.min_ielts_overall, pol.min_pte_overall, pol.teaching_language)
         if sig in seen_sig and seen_sig[sig] != val_sig:
@@ -1156,17 +1241,23 @@ def get_phase5_policy_metrics():
 
     return {
         'total_courses': total_courses,
-        'total_policies': active_policies.count(),
+        'unique_deduped_courses': unique_deduped_courses,
+        'total_policies': verified_policies.count(),
+        'inferred_policies_count': len(inferred_lang_unis),
         'direct_academic_requirements': len(direct_acad_ids),
         'inherited_academic_requirements': inherited_acad_count,
         'direct_english_requirements': len(direct_eng_ids),
         'inherited_english_requirements': inherited_eng_count,
         'bangladesh_policy_universities': len(bd_pol_unis),
-        'bangladesh_covered_courses': active_courses.filter(
-            Q(id__in=direct_acad_ids) | Q(university_id__in=bd_pol_unis)
-        ).count(),
-        'teaching_language_covered': teaching_lang_known,
-        'verified_tuition_covered': verified_tuition,
+        'bangladesh_covered_courses': len(direct_acad_ids) + inherited_acad_count,
+        'teaching_language_direct_verified': lang_direct,
+        'teaching_language_policy_verified': lang_policy,
+        'teaching_language_inferred_unverified': lang_inferred,
+        'teaching_language_unknown': lang_unknown,
+        'teaching_language_covered': teaching_lang_verified_total,
+        'teaching_language_by_country': lang_by_country,
+        'verified_tuition_covered': direct_tuition_cnt,
+        'inherited_tuition_covered': inherited_tuition_cnt,
         'unis_missing_policies': unis_missing_policies,
         'conflicting_policies': conflicting_policies,
         'zero_course_audit': audit_zero_course_universities(),
