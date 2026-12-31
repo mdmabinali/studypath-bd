@@ -4983,7 +4983,7 @@ class Phase42QualityCorrectionTests(TestCase):
         )
         ev = evaluate_course_eligibility(profile, kr_course)
         self.assertNotEqual(ev['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
-        self.assertEqual(ev['status_label'], 'More Information Required')
+        self.assertEqual(ev['status_label'], 'Potential Match')
 
     def test_02_tuition_fee_annual_vs_total_deposit_credit_domestic_and_lock(self):
         from .services.ai_extractor import AiAssistedExtractor
@@ -5303,12 +5303,15 @@ class Phase5PolicyInheritanceAndMatchingTests(TestCase):
         self.assertIn(ev_nurs['overall_status'], (EligibilityResult.STATUS_NOT_ELIGIBLE, EligibilityResult.STATUS_IMPROVEMENT_REQUIRED))
         self.assertFalse(ev_nurs['is_eligible_for_display'])
 
-        # Unknown teaching language blocks Verified Match even when GPAs/English match
+        # Unknown teaching language blocks Verified Match even when GPAs/English match;
+        # instead it classifies conservatively as Potential Match until official language is verified.
         UniversityAdmissionPolicy.objects.filter(
             university=self.uni, policy_type=UniversityAdmissionPolicy.TYPE_TEACHING_LANG
         ).update(teaching_language='Unknown')
         ev_unknown_lang = evaluate_course_eligibility(profile, self.pg_cs, student_english_bands=bands)
-        self.assertEqual(ev_unknown_lang['overall_status'], EligibilityResult.STATUS_INSUFFICIENT_INFO)
+        self.assertEqual(ev_unknown_lang['overall_status'], EligibilityResult.STATUS_POTENTIALLY_ELIGIBLE)
+        self.assertNotEqual(ev_unknown_lang['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
+        self.assertEqual(ev_unknown_lang['evaluation_categories']['teaching_language']['status'], 'unknown')
 
     def test_automated_bd_english_language_extraction_and_lock_protection(self):
         from core.services.policy_engine import discover_and_sync_university_policies, extract_bangladesh_policies_from_text
@@ -5495,6 +5498,180 @@ class Phase6ConsistencySecurityAndRehearsalTests(TestCase):
         r2 = c2.get('/api/profile/').json()
         self.assertEqual(r1.get('email'), 'priv1@example.com')
         self.assertFalse(r2.get('has_profile'))
+
+
+class Phase61ImprovementsAndPerformanceTests(TestCase):
+    """Phase 6.1 regression tests for 5-category evaluation, comparison UI data, KR/CA fees, and unified metrics."""
+
+    def setUp(self):
+        self.uk, _ = Country.objects.get_or_create(
+            slug='united-kingdom',
+            defaults={'name': 'United Kingdom', 'flag_emoji': 'GB', 'display_order': 2},
+        )
+        self.kr, _ = Country.objects.get_or_create(
+            slug='south-korea',
+            defaults={'name': 'South Korea', 'flag_emoji': 'KR', 'display_order': 6},
+        )
+        self.uni = University.objects.create(
+            country=self.uk,
+            name='Manchester Assessment University',
+            slug='manchester-assessment-university',
+            official_website='https://www.manchester-assess.ac.uk/',
+            recognition_status=University.RECOGNITION_RECOGNIZED,
+            recognition_source_url='https://www.gov.uk/check-university-award-degree',
+            is_active=True,
+        )
+        self.zero_uni = University.objects.create(
+            country=self.kr,
+            name='Empty Korean University',
+            slug='empty-korean-university',
+            official_website='https://www.empty-kr.ac.kr/',
+            recognition_status=University.RECOGNITION_RECOGNIZED,
+            is_active=True,
+        )
+        UniversityAdmissionPolicy.objects.create(
+            university=self.uni,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_DEGREE,
+            policy_type=UniversityAdmissionPolicy.TYPE_BANGLADESH,
+            degree_level=Course.DEGREE_MASTERS,
+            applicant_country='Bangladesh',
+            min_bachelor_cgpa=Decimal('3.00'),
+            official_source_url='https://www.manchester-assess.ac.uk/bangladesh',
+            verification_date=date.today(),
+            verification_status='VERIFIED',
+        )
+        UniversityAdmissionPolicy.objects.create(
+            university=self.uni,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_DEGREE,
+            policy_type=UniversityAdmissionPolicy.TYPE_ENGLISH,
+            degree_level=Course.DEGREE_MASTERS,
+            applicant_country='International',
+            min_ielts_overall=Decimal('6.5'),
+            min_ielts_listening=Decimal('6.0'),
+            min_ielts_reading=Decimal('6.0'),
+            min_ielts_writing=Decimal('6.0'),
+            min_ielts_speaking=Decimal('6.0'),
+            official_source_url='https://www.manchester-assess.ac.uk/english',
+            verification_date=date.today(),
+            verification_status='VERIFIED',
+        )
+        self.c_verified_no_fee = Course.objects.create(
+            university=self.uni,
+            name='MSc Computer Science Verified',
+            degree_level=Course.DEGREE_MASTERS,
+            teaching_language='English',
+            academic_background_requirements='Honours degree in Computer Science or Software Engineering.',
+            official_source_url='https://www.manchester-assess.ac.uk/cs',
+            verification_date=date.today(),
+            is_verified=True,
+            is_approved=True,
+            is_active=True,
+        )
+        self.c_unknown_lang = Course.objects.create(
+            university=self.uni,
+            name='MSc Artificial Intelligence Unverified Language',
+            degree_level=Course.DEGREE_MASTERS,
+            teaching_language='Unknown',
+            academic_background_requirements='Honours degree in Computer Science.',
+            official_source_url='https://www.manchester-assess.ac.uk/ai',
+            verification_date=date.today(),
+            is_verified=True,
+            is_approved=True,
+            is_active=True,
+        )
+
+    def test_independent_five_categories_missing_financial_and_teaching_lang_potential(self):
+        profile = StudentProfile.objects.create(
+            first_name='Tariq', last_name='BD', mobile='01712345699', email='tariq61@example.com',
+            ssc_gpa=Decimal('4.80'), ssc_passing_year=2018,
+            hsc_gpa=Decimal('4.70'), hsc_passing_year=2020,
+            bachelor_cgpa=Decimal('3.20'), bachelor_passing_year=2024,
+            bachelor_subject_raw='Computer Science and Engineering',
+            bachelor_subject_normalized='Computer Science',
+            ielts_overall=Decimal('6.5'),
+        )
+        bands = {'listening': 6.5, 'reading': 6.0, 'writing': 6.0, 'speaking': 6.5}
+
+        # Missing financial fee/scholarship does NOT reject Verified Match when teaching language is verified
+        ev_ver = evaluate_course_eligibility(profile, self.c_verified_no_fee, student_english_bands=bands)
+        self.assertEqual(ev_ver['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
+        self.assertEqual(ev_ver['evaluation_categories']['academic']['status_color'], 'green')
+        self.assertEqual(ev_ver['evaluation_categories']['english']['status_color'], 'green')
+        self.assertEqual(ev_ver['evaluation_categories']['subject']['status_color'], 'green')
+        self.assertEqual(ev_ver['evaluation_categories']['teaching_language']['status_color'], 'green')
+        self.assertEqual(ev_ver['evaluation_categories']['financial']['status_color'], 'grey')
+        self.assertEqual(ev_ver['unmet_requirements'], [])
+        self.assertIn('Official international tuition fee schedule', ev_ver['missing_university_information'])
+        self.assertEqual(ev_ver['missing_student_information'], [])
+
+        # Every comparison row provides full table UI fields
+        for row in ev_ver['comparisons']:
+            self.assertIn(row['status_color'], ('green', 'amber', 'red', 'grey'))
+            self.assertTrue(row.get('status_text'))
+            self.assertTrue(row.get('reason'))
+            self.assertIn('required_improvement', row)
+            self.assertIn('official_source', row)
+
+        # Unverified teaching language yields Potential Match (never Verified Match)
+        ev_pot = evaluate_course_eligibility(profile, self.c_unknown_lang, student_english_bands=bands)
+        self.assertEqual(ev_pot['overall_status'], EligibilityResult.STATUS_POTENTIALLY_ELIGIBLE)
+        self.assertNotEqual(ev_pot['overall_status'], EligibilityResult.STATUS_ELIGIBLE)
+        self.assertIn('Verified teaching language', ev_pot['missing_university_information'])
+
+    def test_kr_ca_tuition_table_parser_and_unified_metrics(self):
+        from core.services.policy_engine import extract_tuition_policies_from_text, get_phase5_policy_metrics
+
+        ajou_txt = (
+            'Estimated Cost for International Students\n'
+            'Undergraduate Tuition and Fees table\nCost\nNote\nTuition\n$3,748 ~ $4,916\nTuition per semester\n'
+        )
+        ajou_pols = extract_tuition_policies_from_text(
+            ajou_txt, source_url='https://www.ajou.ac.kr/iadmissions_en/undergraduate/tuition.do', default_currency='KRW'
+        )
+        self.assertTrue(ajou_pols)
+        self.assertEqual(ajou_pols[0]['tuition_currency'], 'USD')
+        self.assertEqual(ajou_pols[0]['tuition_semester_fee'], Decimal('3748'))
+
+        jnu_txt = 'Undergraduates\nCollege\nTuition Fee (KRW / Per Semester)\nEngineering\n2,370,000\n'
+        jnu_pols = extract_tuition_policies_from_text(
+            jnu_txt, source_url='https://global.jnu.ac.kr/Academics/Resources/Tuition', default_currency='KRW'
+        )
+        self.assertTrue(jnu_pols)
+        self.assertEqual(jnu_pols[0]['tuition_currency'], 'KRW')
+        self.assertEqual(jnu_pols[0]['tuition_semester_fee'], Decimal('2370000'))
+
+        m = get_phase5_policy_metrics()
+        self.assertEqual(
+            m['universities_with_courses'] + m['universities_without_courses'],
+            m['total_active_universities'],
+        )
+        self.assertEqual(m['universities_without_courses'], m['zero_course_audit']['total_zero_course_universities'])
+
+    def test_summary_universities_and_course_detail_api_consistency(self):
+        client = Client()
+        client.post('/profile/save/?slim=1', {
+            'first_name': 'ApiCheck', 'last_name': 'Student', 'mobile': '01722223333', 'email': 'apicheck@example.com',
+            'ssc_gpa': '4.80', 'ssc_passing_year': '2018',
+            'hsc_gpa': '4.70', 'hsc_passing_year': '2020',
+            'bachelor_cgpa': '3.20', 'bachelor_passing_year': '2024',
+            'bachelor_subject': 'Computer Science and Engineering',
+            'ielts_overall': '6.5',
+        })
+        sum_data = client.get('/api/recommendations/summary/').json()
+        self.assertTrue(sum_data['ok'])
+        uk_row = next(r for r in sum_data['countries'] if r['id'] == 'United Kingdom')
+        self.assertEqual(uk_row['potential_courses'] + uk_row['profile_incomplete_courses'], 2)
+
+        uni_data = client.get('/api/universities/?country=united-kingdom&q=Manchester%20Assessment').json()
+        self.assertGreaterEqual(uni_data['total_count'], 1)
+        self.assertTrue(any(u.get('id') == 'manchester-assessment-university' for u in uni_data['results']))
+
+        course_data = client.get(f'/api/courses/{self.c_unknown_lang.pk}/').json()
+        ev = course_data['course']['eligibility']
+        self.assertIn('evaluation_categories', ev)
+        self.assertIn('missing_student_information', ev)
+        self.assertIn('missing_university_information', ev)
+
 
 
 

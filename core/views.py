@@ -709,6 +709,7 @@ def universities_api(request, country_slug=None):
                 u,
                 relevant_courses,
                 scholarships=scholarships,
+                lightweight=True,
             )
             if student_profile is not None
             else None
@@ -845,6 +846,9 @@ def university_detail_api(request, slug):
     })
 
 
+_SUMMARY_SNAPSHOT_MEM = {}
+
+
 @require_GET
 @never_cache
 def recommendations_summary_api(request):
@@ -854,60 +858,91 @@ def recommendations_summary_api(request):
     """
     student_profile = _get_session_profile(request)
     target_degree = student_profile.study_level if student_profile is not None else Course.DEGREE_BACHELORS
+    catalog_ver = _get_catalog_cache_version()
     summary_cache_key = (
-        f'studypath_rec_summary_v{_get_catalog_cache_version()}_{_profile_cache_token(student_profile)}_{target_degree}'
+        f'studypath_rec_summary_v{catalog_ver}_{_profile_cache_token(student_profile)}_{target_degree}'
     )
     cached_summary = cache.get(summary_cache_key)
     if cached_summary is not None:
         return JsonResponse(cached_summary)
 
-    countries_list = list(Country.objects.filter(is_active=True).order_by('display_order', 'name'))
-
-    courses_qs = (
-        Course.objects.filter(
-            is_active=True,
-            is_approved=True,
-            is_duplicate_merged=False,
-            degree_level=target_degree,
-        )
-        .prefetch_related(
-            Prefetch(
-                'academic_requirements',
-                queryset=AcademicRequirement.objects.all(),
-                to_attr='prefetched_academic_requirements',
+    from django.db.models import Count, Max
+    c_stats = Course.objects.filter(
+        is_active=True,
+        is_approved=True,
+        is_duplicate_merged=False,
+        degree_level=target_degree,
+        university__is_active=True,
+        university__country__is_active=True,
+    ).aggregate(cnt=Count('id'), max_id=Max('id'))
+    p_cnt = UniversityAdmissionPolicy.objects.filter(is_active=True, verification_status='VERIFIED').count()
+    snap_sig = (catalog_ver, target_degree, c_stats['cnt'], c_stats['max_id'], p_cnt)
+    snap_marker_key = f'studypath_summary_snap_v{catalog_ver}_{target_degree}_{c_stats["cnt"]}_{c_stats["max_id"]}_{p_cnt}'
+    snap = _SUMMARY_SNAPSHOT_MEM.get(snap_sig) if cache.get(snap_marker_key) else None
+    if snap is None:
+        countries_list = list(Country.objects.filter(is_active=True).order_by('display_order', 'name'))
+        courses_list = list(
+            Course.objects.filter(
+                is_active=True,
+                is_approved=True,
+                is_duplicate_merged=False,
+                degree_level=target_degree,
+                university__is_active=True,
+                university__country__is_active=True,
+            ).defer(
+                'required_documents',
+                'scholarship_details',
+                'moi_notes',
+                'additional_mandatory_fees',
+                'application_portal_url',
             )
         )
-    )
-    unis_qs = (
-        University.objects.filter(
-            is_active=True,
-            country__is_active=True,
-            courses__is_active=True,
-            courses__is_approved=True,
-            courses__is_duplicate_merged=False,
-            courses__degree_level=target_degree,
-        )
-        .distinct()
-        .select_related('country')
-        .prefetch_related(
-            Prefetch('courses', queryset=courses_qs, to_attr='active_courses'),
-            Prefetch(
-                'scholarships',
-                queryset=Scholarship.objects.filter(is_active=True),
-                to_attr='active_scholarships',
-            ),
-            Prefetch(
-                'english_requirements',
-                queryset=EnglishRequirement.objects.filter(verification_status='VERIFIED'),
-                to_attr='prefetched_english_requirements',
-            ),
-            Prefetch(
-                'admission_policies',
-                queryset=UniversityAdmissionPolicy.objects.filter(is_active=True, verification_status='VERIFIED'),
-                to_attr='prefetched_admission_policies',
-            ),
-        )
-    )
+        if courses_list:
+            acad_by_course = {}
+            for req in AcademicRequirement.objects.filter(
+                course__degree_level=target_degree,
+                course__is_active=True,
+                course__is_approved=True,
+                course__is_duplicate_merged=False,
+            ):
+                acad_by_course.setdefault(req.course_id, []).append(req)
+
+            uni_ids = {c.university_id for c in courses_list}
+            unis_by_id = {
+                u.id: u
+                for u in University.objects.filter(id__in=uni_ids, is_active=True, country__is_active=True).select_related('country')
+            }
+            eng_by_uni = {}
+            for er in EnglishRequirement.objects.filter(university_id__in=uni_ids, verification_status='VERIFIED'):
+                eng_by_uni.setdefault(er.university_id, []).append(er)
+            pol_by_uni = {}
+            for pol in UniversityAdmissionPolicy.objects.filter(
+                university_id__in=uni_ids, is_active=True, verification_status='VERIFIED'
+            ):
+                pol_by_uni.setdefault(pol.university_id, []).append(pol)
+
+            courses_by_uni = {}
+            for c in courses_list:
+                c.prefetched_academic_requirements = acad_by_course.get(c.pk, ())
+                u = unis_by_id.get(c.university_id)
+                if u is not None:
+                    c.university = u
+                    courses_by_uni.setdefault(u.id, []).append(c)
+
+            for uid, u in unis_by_id.items():
+                u.prefetched_english_requirements = eng_by_uni.get(uid, ())
+                u.prefetched_admission_policies = pol_by_uni.get(uid, ())
+                u.active_courses = deduplicate_courses_in_memory(courses_by_uni.get(uid, ()))
+            unis_qs = list(unis_by_id.values())
+        else:
+            unis_qs = []
+        snap = (countries_list, unis_qs)
+        if len(_SUMMARY_SNAPSHOT_MEM) >= 6:
+            _SUMMARY_SNAPSHOT_MEM.clear()
+        _SUMMARY_SNAPSHOT_MEM[snap_sig] = snap
+        cache.set(snap_marker_key, True, PUBLIC_CATALOG_CACHE_TTL)
+
+    countries_list, unis_qs = snap
 
     by_country = {
         c.pk: {
@@ -931,14 +966,11 @@ def recommendations_summary_api(request):
         bucket = by_country.get(u.country_id)
         if bucket is None:
             continue
-        courses = getattr(u, 'active_courses', [])
+        courses = getattr(u, 'active_courses', ())
         if not courses:
             continue
-        for c in courses:
-            c.university = u
-        schols = getattr(u, 'active_scholarships', [])
         if student_profile is not None:
-            uni_rec = UniversityMatchingService.match_university(student_profile, u, courses, scholarships=schols)
+            uni_rec = UniversityMatchingService.match_university(student_profile, u, courses, lightweight=True)
             retained = uni_rec['retained_courses']
         else:
             uni_rec = None

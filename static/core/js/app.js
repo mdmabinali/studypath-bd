@@ -1132,22 +1132,65 @@ async function renderCourse() {
 
   let eligibilityHtml = '';
   if (ev) {
+    const statusDotMap = {
+      green: 'is-green',
+      amber: 'is-amber',
+      red: 'is-red',
+      grey: 'is-grey'
+    };
+    const catMap = ev.evaluation_categories || {};
+    const catItems = [
+      ['Academic', catMap.academic],
+      ['English', catMap.english],
+      ['Subject', catMap.subject],
+      ['Teaching Language', catMap.teaching_language],
+      ['Financial Info', catMap.financial]
+    ].filter(([, item]) => Boolean(item));
+    const categoryPillsHtml = catItems.length
+      ? `<div class="elig-cat-strip">${catItems.map(([title, item]) => {
+          const cls = statusDotMap[item.status_color] || 'is-grey';
+          return `<span class="elig-cat-pill ${cls}" title="${escapeHtml(item.reason || '')}"><span class="elig-dot ${cls}" aria-hidden="true"></span><strong>${escapeHtml(title)}:</strong> ${escapeHtml(item.status_label || '')}</span>`;
+        }).join('')}</div>`
+      : '';
+
     const compareRows = (ev.comparisons || []).length
       ? `
         <div class="compare-table-wrap">
           <table class="compare-table">
             <thead>
-              <tr><th>Requirement</th><th>Course Minimum</th><th>Your Profile</th><th>Check</th></tr>
+              <tr>
+                <th>Requirement</th>
+                <th>University Requirement</th>
+                <th>Student Qualification</th>
+                <th>Status</th>
+                <th>Required Improvement</th>
+                <th>Official Source</th>
+              </tr>
             </thead>
             <tbody>
-              ${ev.comparisons.map(row => `
-                <tr>
-                  <td>${escapeHtml(row.label)}</td>
-                  <td>${escapeHtml(row.required)}</td>
-                  <td>${escapeHtml(row.student)}</td>
-                  <td>${row.met ? '✓ Meets' : (row.gap ? '✕ ' + escapeHtml(row.gap) : '✕ Below')}</td>
-                </tr>
-              `).join('')}
+              ${ev.comparisons.map(row => {
+                const rowColor = row.status_color || (row.met ? 'green' : 'red');
+                const cls = statusDotMap[rowColor] || 'is-grey';
+                const statusText = row.status_text || (row.met ? 'Satisfied' : (row.gap || 'Below minimum'));
+                const impText = row.required_improvement || (row.met ? 'None' : (row.gap || 'See official requirement'));
+                const srcUrl = safeHttpUrl(row.official_source || row.source_url);
+                const srcHtml = srcUrl
+                  ? `<a href="${escapeHtml(srcUrl)}" target="_blank" rel="noopener noreferrer" class="compare-src-link">Source ↗</a>`
+                  : '<span class="compare-muted">—</span>';
+                const reasonHtml = row.reason
+                  ? `<div class="compare-reason">${escapeHtml(row.reason)}</div>`
+                  : '';
+                return `
+                  <tr>
+                    <td data-label="Requirement"><strong>${escapeHtml(row.label)}</strong>${reasonHtml}</td>
+                    <td data-label="University Requirement">${escapeHtml(row.required || 'Unavailable')}</td>
+                    <td data-label="Student Qualification">${escapeHtml(row.student || '—')}</td>
+                    <td data-label="Status"><span class="compare-status-pill ${cls}"><span class="elig-dot ${cls}" aria-hidden="true"></span>${escapeHtml(statusText)}</span></td>
+                    <td data-label="Required Improvement">${escapeHtml(impText)}</td>
+                    <td data-label="Official Source">${srcHtml}</td>
+                  </tr>
+                `;
+              }).join('')}
             </tbody>
           </table>
         </div>
@@ -1181,11 +1224,19 @@ async function renderCourse() {
     const failedList = (ev.unmet_requirements || []).length
       ? `<li><strong>Below minimum:</strong> ${escapeHtml(ev.unmet_requirements.join(', '))}</li>`
       : '';
-    const missingList = (ev.missing_requirements || []).length
+    const missingStu = Array.isArray(ev.missing_student_information) ? ev.missing_student_information : [];
+    const missingUni = Array.isArray(ev.missing_university_information) ? ev.missing_university_information : [];
+    const missingStuHtml = missingStu.length
+      ? `<li><strong>Missing from your profile:</strong> ${escapeHtml(missingStu.join(', '))}</li>`
+      : '';
+    const missingUniHtml = missingUni.length
+      ? `<li><strong>Missing official university data:</strong> ${escapeHtml(missingUni.join(', '))}</li>`
+      : '';
+    const fallbackMissingHtml = (!missingStu.length && !missingUni.length && (ev.missing_requirements || []).length)
       ? `<li><strong>Information missing / needs verification:</strong> ${escapeHtml(ev.missing_requirements.join(', '))}</li>`
       : '';
-    const breakdownHtml = (passedList || failedList || missingList)
-      ? `<ul class="elig-reasons" style="margin-top:6px">${passedList}${failedList}${missingList}</ul>`
+    const breakdownHtml = (passedList || failedList || missingStuHtml || missingUniHtml || fallbackMissingHtml)
+      ? `<ul class="elig-reasons" style="margin-top:6px">${passedList}${failedList}${missingStuHtml}${missingUniHtml}${fallbackMissingHtml}</ul>`
       : '';
 
     eligibilityHtml = `
@@ -1194,6 +1245,7 @@ async function renderCourse() {
           <strong style="font-size:14px">Profile-Based Eligibility &amp; Subject Assessment</strong>
           <span class="${badgeClass(ev.overall_status)}">${escapeHtml(ev.status_label)}</span>
         </div>
+        ${categoryPillsHtml}
         ${subjCategoryHtml}
         <p style="margin:8px 0 4px;font-size:13px;color:#21375f">${escapeHtml(ev.summary)}</p>
         ${breakdownHtml}

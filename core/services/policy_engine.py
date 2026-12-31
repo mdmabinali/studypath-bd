@@ -82,7 +82,10 @@ TUITION_PAGE_KEYWORDS = (
     'course-fees',
     'fee-schedule',
     'fees-and-funding',
+    'fees-funding',
     'tuition-and-fees',
+    'tuition-fees',
+    'student-fees',
 )
 
 ANGLOPHONE_CHARTER_COUNTRIES = {'Australia', 'United Kingdom', 'New Zealand'}
@@ -420,7 +423,7 @@ def extract_teaching_language_policy_from_text(text, source_url='', country_name
     label, evidence = verify_teaching_language_from_text(text)
     if label in (Course.TEACHING_LANG_UNKNOWN, ''):
         m_inst = re.search(
-            r'([^\n.]*(?:(?:all|most)?\s*(?:our\s+)?(?:undergraduate|postgraduate|degree|taught)?\s*(?:courses|programmes|programs)\s+(?:are|will\s+be)\s+(?:taught|delivered|conducted|assessed)(?:\s+and\s+assessed)?\s+(?:solely|entirely|exclusively|primarily)?\s*in\s+english|(?:primary\s+)?(?:language|medium)\s+of\s+(?:instruction|tuition|delivery)\s+(?:at\s+(?:the\s+)?[a-z\s]{2,40}\s+)?is\s+english|teaching\s+language\s*[:\-]\s*english|100%\s+english\s+track)[^\n.]*)',
+            r'([^\n.]*(?:(?:all|most)?\s*(?:our\s+)?(?:undergraduate|postgraduate|degree|taught)?\s*(?:courses|programmes|programs)\s+(?:are|will\s+be)\s+(?:taught|delivered|conducted|assessed|examined)(?:\s+and\s+(?:assessed|examined))?\s+(?:solely|entirely|exclusively|primarily)?\s*in\s+english|(?:primary\s+)?(?:language|medium)\s+of\s+(?:instruction|tuition|delivery|study)\s*(?:at\s+(?:the\s+)?[a-z\s]{2,40})?\s*(?:is|:)\s*english|english[\s-]+medium\s+instruction|teaching\s+language\s*[:\-]\s*english|100%\s+english[\s-]+taught)[^\n.]*)',
             text,
             re.I,
         )
@@ -441,6 +444,27 @@ def extract_teaching_language_policy_from_text(text, source_url='', country_name
     }
 
 
+def _detect_snippet_currency(snippet, default_currency=''):
+    low = (snippet or '').lower()
+    if any(k in low for k in ('krw', '₩', 'won', '원')):
+        return 'KRW'
+    if re.search(r'\b(?:cad|c\$)\b', low):
+        return 'CAD'
+    if re.search(r'\b(?:usd|us\$)\b', low):
+        return 'USD'
+    if re.search(r'\b(?:aud|a\$)\b', low):
+        return 'AUD'
+    if re.search(r'\b(?:nzd|nz\$)\b', low):
+        return 'NZD'
+    if re.search(r'\b(?:gbp|£)\b', low) or '£' in snippet:
+        return 'GBP'
+    if re.search(r'\b(?:myr|rm)\b', low):
+        return 'MYR'
+    if '$' in snippet and default_currency == 'KRW':
+        return 'USD'
+    return (default_currency or '').strip()[:10]
+
+
 def extract_tuition_policies_from_text(text, source_url='', default_currency=''):
     """
     Extract official international fee schedule rows separated cleanly into annual,
@@ -450,12 +474,13 @@ def extract_tuition_policies_from_text(text, source_url='', default_currency='')
         return []
     year = _extract_academic_year(text)
     policies = []
+    seen_degrees = set()
     for deg, kw_re in (
         (Course.DEGREE_BACHELORS, r'undergraduate|bachelor|freshman'),
         (Course.DEGREE_MASTERS, r'postgraduate|master(?:\'?s)?|graduate\s+(?:school|taught|tuition|fees)'),
-        (UniversityAdmissionPolicy.DEGREE_ALL, r'international\s+(?:student\s+)?tuition|tuition\s+fee'),
+        (UniversityAdmissionPolicy.DEGREE_ALL, r'international\s+(?:student\s+)?tuition|estimated\s+cost|tuition\s+and\s+fees|tuition\s+fee'),
     ):
-        for m in re.finditer(rf'(?:{kw_re})[\s\S]{{0,700}}', text, re.I):
+        for m in re.finditer(rf'(?:{kw_re})[\s\S]{{0,1400}}', text, re.I):
             snippet = m.group(0)
             tuition = (
                 AiAssistedExtractor.extract_structured_fields(
@@ -465,30 +490,62 @@ def extract_tuition_policies_from_text(text, source_url='', default_currency='')
                 ).get('tuition')
                 or {}
             )
-            curr = (tuition.get('currency') or default_currency or '').strip()[:10]
+            curr = _detect_snippet_currency(snippet, default_currency=tuition.get('currency') or default_currency)
             ann = tuition.get('annual_fee')
             tot = tuition.get('total_program_fee')
             sem = tuition.get('semester_fee')
+            fee_period_label = tuition.get('fee_type') or ''
 
-            # Fallback regex for Korean KRW/won semester or CAD/MYR/AUD/NZD table schedules
-            if (ann is None and tot is None and sem is None) and curr:
-                m_krw = re.search(
-                    r'(?:KRW|₩|won)\s*([0-9]{1,2},[0-9]{3},[0-9]{3})|([0-9]{1,2},[0-9]{3},[0-9]{3})\s*(?:KRW|won|원)',
-                    snippet,
-                    re.I,
+            # Fallback regex for Korean KRW/won semester or USD/CAD/AUD/NZD/MYR HTML table schedules
+            if ann is None and tot is None and sem is None and curr:
+                is_per_credit = bool(re.search(r'per\s+credit|credit\s+hour', snippet, re.I)) and not re.search(
+                    r'(?:per\s+year|annual|per\s+semester|tuition\s+per\s+semester|krw\s*/\s*per\s*semester)', snippet, re.I
                 )
-                if m_krw and curr == 'KRW':
-                    val = _parse_decimal_safe((m_krw.group(1) or m_krw.group(2)).replace(',', ''), '1000000', '25000000')
-                    if val is not None:
-                        if re.search(r'year|annual|2\s*semesters', snippet, re.I):
-                            ann = val
-                        else:
-                            sem = val
+                if curr == 'KRW':
+                    m_krw = re.search(
+                        r'(?:KRW|₩|won)\s*([0-9]{1,2},[0-9]{3},[0-9]{3})|([0-9]{1,2},[0-9]{3},[0-9]{3})\s*(?:KRW|won|원)',
+                        snippet,
+                        re.I,
+                    )
+                    if not m_krw and re.search(r'krw\s*/\s*per\s*semester|krw|₩|won|원', snippet, re.I):
+                        m_krw = re.search(r'\b([1-9],[0-9]{3},[0-9]{3})\b', snippet)
+                    if m_krw:
+                        val = _parse_decimal_safe((m_krw.group(1) or m_krw.group(2)).replace(',', ''), '1000000', '25000000')
+                        if val is not None:
+                            if re.search(r'per\s+year|annual|2\s*semesters', snippet, re.I):
+                                ann = val
+                                fee_period_label = 'annual'
+                            else:
+                                sem = val
+                                fee_period_label = 'per semester'
+                elif not is_per_credit and curr in ('USD', 'CAD', 'AUD', 'NZD', 'GBP', 'MYR'):
+                    m_amt = re.search(
+                        r'(?:CAD|C\$|USD|US\$|AUD|A\$|NZD|NZ\$|GBP|£|MYR|RM|\$)\s*([1-9][0-9]{0,2},[0-9]{3}(?:\.[0-9]{2})?|[3-9][0-9]{3,4}(?:\.[0-9]{2})?)',
+                        snippet,
+                        re.I,
+                    )
+                    if m_amt:
+                        lo = '1500' if curr in ('USD', 'CAD', 'AUD', 'NZD', 'GBP') else '5000'
+                        hi = '120000' if curr in ('USD', 'CAD', 'AUD', 'NZD', 'GBP') else '250000'
+                        val = _parse_decimal_safe(m_amt.group(1).replace(',', ''), lo, hi)
+                        if val is not None:
+                            if re.search(r'per\s+semester|tuition\s+per\s+semester|\bsemester\b', snippet, re.I):
+                                sem = val
+                                fee_period_label = 'per semester'
+                            elif re.search(r'total\s+(?:program|programme|course)\s+fee', snippet, re.I):
+                                tot = val
+                                fee_period_label = 'total program'
+                            elif re.search(r'per\s+year|annual|full[- ]time|international\s+tuition|tuition\s+fee', snippet, re.I):
+                                ann = val
+                                fee_period_label = 'annual'
 
-            if ann is None and tot is None and sem is None or not curr:
+            if (ann is None and tot is None and sem is None) or not curr:
+                continue
+            if deg in seen_degrees:
                 continue
             if policies and deg == UniversityAdmissionPolicy.DEGREE_ALL:
                 continue
+            seen_degrees.add(deg)
             policies.append({
                 'policy_scope': UniversityAdmissionPolicy.SCOPE_UNIVERSITY if deg == UniversityAdmissionPolicy.DEGREE_ALL else UniversityAdmissionPolicy.SCOPE_DEGREE,
                 'policy_type': UniversityAdmissionPolicy.TYPE_TUITION,
@@ -499,7 +556,7 @@ def extract_tuition_policies_from_text(text, source_url='', default_currency='')
                 'tuition_semester_fee': sem,
                 'tuition_total_fee': tot,
                 'tuition_currency': curr,
-                'fee_period': (tuition.get('fee_type') or ('per semester' if sem else 'annual'))[:40],
+                'fee_period': (fee_period_label or ('per semester' if sem else 'annual'))[:40],
                 'official_source_url': source_url[:500],
                 'supporting_text': (tuition.get('supporting_text') or re.sub(r'\s+', ' ', snippet[:320]))[:500],
             })
@@ -703,7 +760,9 @@ def discover_and_sync_university_policies(university, fetcher=None, max_pages=10
                     _enqueue(lurl, 0)
                 elif not curr_is_country_idx and any(k in low_url or k in ltxt for k in ('country-specific', 'country specific', 'your-country', 'by-country', 'international-high-school', 'recognised-qualifications', 'country-requirements')):
                     _enqueue(lurl, 1)
-                elif any(k in low_url or k in ltxt for k in ENG_PAGE_KEYWORDS):
+                elif any(k in low_url or k in ltxt for k in ENG_PAGE_KEYWORDS) and not any(
+                    bad_eng in low_url for bad_eng in ('/subjects/english', '/program/english', 'english-professor', 'english-literature', 'creative-writing', 'magazine.')
+                ):
                     _enqueue(lurl, 2)
                     if not university.english_page_url:
                         university.english_page_url = lurl[:500]
@@ -767,7 +826,12 @@ def discover_and_sync_university_policies(university, fetcher=None, max_pages=10
                 updated_count += 1
 
         # 4. Tuition schedules (degree-scoped HTML/PDF tables)
-        if any(k in norm.lower() for k in TUITION_PAGE_KEYWORDS) or is_pdf:
+        is_explicit_tuition = (
+            (university.tuition_page_url and _normalize_url(university.tuition_page_url) == norm)
+            or any(k in norm.lower() for k in TUITION_PAGE_KEYWORDS)
+            or is_pdf
+        )
+        if is_explicit_tuition:
             for fee_pol in extract_tuition_policies_from_text(text, source_url=norm, default_currency=currency_hint):
                 fee_pol['source_document'] = src_doc
                 obj, created = _upsert_admission_policy(university, fee_pol)
@@ -867,15 +931,15 @@ def _policy_matches_course(policy, course):
     return False
 
 
-def resolve_effective_course_policies(course, policies=None):
+def resolve_effective_course_policies(course, policies=None, pre_sorted=False):
     """
     Resolve effective inherited requirements for a Course following strict precedence:
       course-specific field > department/faculty policy > campus policy > degree policy > university policy.
     Combines independent verified criteria, never weakens a stricter verified rule,
     and retains exact provenance for every inherited criterion.
     """
+    uni = getattr(course, 'university', None)
     if policies is None:
-        uni = getattr(course, 'university', None)
         policies = getattr(uni, 'prefetched_admission_policies', None) if uni else None
         if policies is None and getattr(course, 'university_id', None):
             policies = list(
@@ -885,8 +949,9 @@ def resolve_effective_course_policies(course, policies=None):
                     verification_status='VERIFIED',
                 )
             )
-    policies = [p for p in (policies or []) if _policy_matches_course(p, course)]
-    policies.sort(key=lambda p: (SCOPE_PRECEDENCE.get(p.policy_scope, 9), 0 if p.applicant_country == 'Bangladesh' else 1, -p.id))
+    policies = [p for p in (policies or ()) if _policy_matches_course(p, course)]
+    if not pre_sorted:
+        policies.sort(key=lambda p: (SCOPE_PRECEDENCE.get(p.policy_scope, 9), 0 if p.applicant_country == 'Bangladesh' else 1, -p.id))
 
     resolved = {
         'min_ssc_gpa': course.min_ssc_gpa,
@@ -909,11 +974,17 @@ def resolve_effective_course_policies(course, policies=None):
         'topik_requirement': getattr(course, 'topik_requirement', '') or '',
         'english_exemptions': '',
         'teaching_language': course.teaching_language or Course.TEACHING_LANG_UNKNOWN,
+        'teaching_language_status': (
+            'direct_verified'
+            if (course.teaching_language and course.teaching_language != Course.TEACHING_LANG_UNKNOWN and bool(getattr(course, 'course_overview', '')))
+            else ('policy_verified' if (course.teaching_language and course.teaching_language != Course.TEACHING_LANG_UNKNOWN) else 'unknown')
+        ),
         'teaching_language_source_url': course.official_source_url or '',
         'tuition_annual_fee': course.tuition_fee,
         'tuition_semester_fee': getattr(course, 'semester_tuition_fee', None),
         'tuition_total_fee': getattr(course, 'total_program_fee', None),
         'tuition_currency': course.currency or '',
+        'tuition_source_url': getattr(course, 'tuition_source_url', '') or '',
         'academic_policy_source_scope': 'course' if (course.min_hsc_gpa or course.min_bachelor_cgpa or course.min_ssc_gpa) else '',
         'english_policy_source_scope': 'course' if (course.min_ielts_overall or course.min_pte_overall) else '',
         'provenance_items': [],
@@ -991,10 +1062,16 @@ def resolve_effective_course_policies(course, policies=None):
             resolved['english_exemptions'] = pol.english_exemptions
             _record_prov(pol, 'English Exemption Policy')
 
-        if pol.teaching_language and pol.teaching_language != Course.TEACHING_LANG_UNKNOWN and resolved['teaching_language'] in ('', Course.TEACHING_LANG_UNKNOWN):
-            resolved['teaching_language'] = pol.teaching_language
-            resolved['teaching_language_source_url'] = pol.official_source_url or resolved['teaching_language_source_url']
-            _record_prov(pol, 'Teaching Language Policy')
+        if pol.teaching_language and pol.teaching_language != Course.TEACHING_LANG_UNKNOWN:
+            if resolved['teaching_language'] in ('', Course.TEACHING_LANG_UNKNOWN):
+                resolved['teaching_language'] = pol.teaching_language
+                resolved['teaching_language_status'] = 'policy_verified'
+                resolved['teaching_language_source_url'] = pol.official_source_url or resolved['teaching_language_source_url']
+                _record_prov(pol, 'Teaching Language Policy')
+            elif resolved['teaching_language_status'] != 'direct_verified':
+                resolved['teaching_language_status'] = 'policy_verified'
+                resolved['teaching_language_source_url'] = pol.official_source_url or resolved['teaching_language_source_url']
+                _record_prov(pol, 'Teaching Language Policy')
 
         if resolved['tuition_annual_fee'] is None and resolved['tuition_semester_fee'] is None and resolved['tuition_total_fee'] is None:
             if pol.tuition_annual_fee or pol.tuition_semester_fee or pol.tuition_total_fee:
@@ -1002,7 +1079,13 @@ def resolve_effective_course_policies(course, policies=None):
                 resolved['tuition_semester_fee'] = pol.tuition_semester_fee
                 resolved['tuition_total_fee'] = pol.tuition_total_fee
                 resolved['tuition_currency'] = pol.tuition_currency or resolved['tuition_currency']
+                resolved['tuition_source_url'] = pol.official_source_url or resolved['tuition_source_url']
                 _record_prov(pol, 'Tuition Fee Schedule')
+
+    if resolved['teaching_language'] in ('', Course.TEACHING_LANG_UNKNOWN):
+        uni = getattr(course, 'university', None)
+        if getattr(uni, 'has_inferred_lang_policy', False) and not FOREIGN_OR_BILINGUAL_TITLE_RE.search(course.name or ''):
+            resolved['teaching_language_status'] = 'inferred_unverified'
 
     return resolved
 
@@ -1227,6 +1310,10 @@ def get_phase5_policy_metrics():
     ).count()
 
     course_uni_ids = set(c.university_id for c in active_courses)
+    total_active_universities = University.objects.filter(is_active=True, country__is_active=True).count()
+    zero_course_audit = audit_zero_course_universities()
+    universities_without_courses = zero_course_audit['total_zero_course_universities']
+    universities_with_courses = total_active_universities - universities_without_courses
     unis_missing_policies = len(course_uni_ids - (bd_pol_unis | eng_pol_unis))
 
     conflicting_policies = 0
@@ -1240,6 +1327,9 @@ def get_phase5_policy_metrics():
             seen_sig[sig] = val_sig
 
     return {
+        'total_active_universities': total_active_universities,
+        'universities_with_courses': universities_with_courses,
+        'universities_without_courses': universities_without_courses,
         'total_courses': total_courses,
         'unique_deduped_courses': unique_deduped_courses,
         'total_policies': verified_policies.count(),
@@ -1260,5 +1350,5 @@ def get_phase5_policy_metrics():
         'inherited_tuition_covered': inherited_tuition_cnt,
         'unis_missing_policies': unis_missing_policies,
         'conflicting_policies': conflicting_policies,
-        'zero_course_audit': audit_zero_course_universities(),
+        'zero_course_audit': zero_course_audit,
     }

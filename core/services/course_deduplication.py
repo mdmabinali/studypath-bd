@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import defaultdict
+from functools import lru_cache
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from django.db import transaction
@@ -48,65 +49,79 @@ DEGREE_TYPE_PATTERNS = [
     ('bed', r'\bb\.?ed\.?\b|bachelor\s+of\s+education'),
 ]
 
+_COMPILED_DEGREE_TYPE_PATTERNS = [
+    (tag, re.compile(pattern, re.I)) for tag, pattern in DEGREE_TYPE_PATTERNS
+]
+_RE_STRIP_FAV = re.compile(r'^\s*favourite\s+', re.I)
+_RE_STRIP_YRS = re.compile(r'\s+\d+\s+\d+\s*(?:yrs?|years?)\s+(?:ft|pt)\b.*$', re.I)
+_RE_STRIP_ONLINE = re.compile(r'\s+this\s+course\s+is\s+available\s+online.*$', re.I)
+_RE_STRIP_LEARN = re.compile(r'\s+learn\s+more\s*$', re.I)
+_RE_PAREN_TAG = re.compile(
+    r'\([^)]*(?:\b(?:ma|msc|ms|mba|mpa|mpp|mph|meng|masc|mres|mphil|llm|med|march|bsc|ba|beng|bba|llb|bcom)\b)[^)]*\)',
+    re.I,
+)
+_RE_PROG_SUFFIX = re.compile(r'\bprogram(?:me)?\s*$', re.I)
+_RE_DEG_LONG = re.compile(
+    r'\b(?:master|masters|bachelor|bachelors)(?:\'s)?\s+(?:of|in)\s+'
+    r'(?:business\s+administration|public\s+administration|public\s+policy|public\s+health|'
+    r'applied\s+science|arts|science|engineering|laws|education|architecture|research|philosophy|commerce)\s*(?:in\s+|[-:]\s*)?',
+    re.I,
+)
+_RE_DEG_SHORT = re.compile(
+    r'\b(?:m\.?b\.?a\.?|m\.?p\.?a\.?|m\.?p\.?p\.?|m\.?p\.?h\.?|m\.?eng\.?|m\.?a\.?sc\.?|m\.?res\.?|m\.?phil\.?|ll\.?m\.?|m\.?ed\.?|m\.?arch\.?|m\.?sc\.?|m\.?a\.?|b\.?b\.?a\.?|b\.?eng\.?|b\.?sc\.?|b\.?a\.?|ll\.?b\.?|b\.?com\.?|b\.?arch\.?|b\.?ed\.?)\b',
+    re.I,
+)
+_RE_CAT_PREFIX = re.compile(r'^\s*(?:[0-9]{2,3}[a-z]|[a-z][0-9][a-z0-9])\s+', re.I)
+_RE_HONS = re.compile(r'\bhons\b')
+_RE_AI = re.compile(r'\bai\b')
+_RE_ML = re.compile(r'\bml\b')
+_RE_IN_WITH = re.compile(r'\b(?:in|with)\b')
+_RE_NON_WORD = re.compile(r'[^\w]+', re.UNICODE)
+_RE_MULTI_SPACE = re.compile(r'\s+')
+_RE_SLASHES = re.compile(r'/+')
 
+
+@lru_cache(maxsize=16384)
 def extract_degree_type_tag(name: str, explicit_degree_type: str = '') -> str:
     combined = f'{explicit_degree_type or ""} {name or ""}'.lower().replace('\u2019', "'")
-    for tag, pattern in DEGREE_TYPE_PATTERNS:
-        if re.search(pattern, combined, re.I):
+    for tag, pattern in _COMPILED_DEGREE_TYPE_PATTERNS:
+        if pattern.search(combined):
             return tag
     return ''
 
 
+@lru_cache(maxsize=16384)
 def normalize_course_title(name: str, explicit_degree_type: str = '') -> tuple[str, str]:
     """Return (degree_type_tag, normalized_subject_title) handling common variations cleanly."""
     raw = (name or '').strip()
     raw = raw.replace('\u2019', "'").replace('\u2018', "'").replace('\u2013', '-').replace('\u2014', '-')
     # Strip scraped card chrome like "Favourite Bachelor of Christian Studies 7 3 yrs FT ... Learn more"
-    raw = re.sub(r'^\s*favourite\s+', '', raw, flags=re.I)
-    raw = re.sub(r'\s+\d+\s+\d+\s*(?:yrs?|years?)\s+(?:ft|pt)\b.*$', '', raw, flags=re.I)
-    raw = re.sub(r'\s+this\s+course\s+is\s+available\s+online.*$', '', raw, flags=re.I)
-    raw = re.sub(r'\s+learn\s+more\s*$', '', raw, flags=re.I)
+    raw = _RE_STRIP_FAV.sub('', raw)
+    raw = _RE_STRIP_YRS.sub('', raw)
+    raw = _RE_STRIP_ONLINE.sub('', raw)
+    raw = _RE_STRIP_LEARN.sub('', raw)
 
     deg_tag = extract_degree_type_tag(raw, explicit_degree_type)
 
     cleaned = raw.lower()
-    # Remove parenthetical degree tags like (MA), (MSc), (MPA) while preserving (Honours)/(Hons) distinction
-    cleaned = re.sub(
-        r'\([^)]*(?:\b(?:ma|msc|ms|mba|mpa|mpp|mph|meng|masc|mres|mphil|llm|med|march|bsc|ba|beng|bba|llb|bcom)\b)[^)]*\)',
-        ' ',
-        cleaned,
-        flags=re.I,
-    )
-    cleaned = re.sub(r'\bprogram(?:me)?\s*$', '', cleaned, flags=re.I)
-    cleaned = re.sub(
-        r'\b(?:master|masters|bachelor|bachelors)(?:\'s)?\s+(?:of|in)\s+'
-        r'(?:business\s+administration|public\s+administration|public\s+policy|public\s+health|'
-        r'applied\s+science|arts|science|engineering|laws|education|architecture|research|philosophy|commerce)\s*(?:in\s+|[-:]\s*)?',
-        ' ',
-        cleaned,
-        flags=re.I,
-    )
-    cleaned = re.sub(
-        r'\b(?:m\.?b\.?a\.?|m\.?p\.?a\.?|m\.?p\.?p\.?|m\.?p\.?h\.?|m\.?eng\.?|m\.?a\.?sc\.?|m\.?res\.?|m\.?phil\.?|ll\.?m\.?|m\.?ed\.?|m\.?arch\.?|m\.?sc\.?|m\.?a\.?|b\.?b\.?a\.?|b\.?eng\.?|b\.?sc\.?|b\.?a\.?|ll\.?b\.?|b\.?com\.?|b\.?arch\.?|b\.?ed\.?)\b',
-        ' ',
-        cleaned,
-        flags=re.I,
-    )
-    # Normalize "Hons" <-> "Honours" consistently (without erasing Honours when one program isn't Honours),
-    # expand common subject abbreviations (AI -> artificial intelligence), strip leading catalog prefixes (93A / P4W)
+    cleaned = _RE_PAREN_TAG.sub(' ', cleaned)
+    cleaned = _RE_PROG_SUFFIX.sub('', cleaned)
+    cleaned = _RE_DEG_LONG.sub(' ', cleaned)
+    cleaned = _RE_DEG_SHORT.sub(' ', cleaned)
     cleaned = cleaned.replace('&', ' and ')
-    cleaned = re.sub(r'^\s*(?:[0-9]{2,3}[a-z]|[a-z][0-9][a-z0-9])\s+', '', cleaned, flags=re.I)
-    cleaned = re.sub(r'\bhons\b', 'honours', cleaned)
-    cleaned = re.sub(r'\bai\b', 'artificial intelligence', cleaned)
-    cleaned = re.sub(r'\bml\b', 'machine learning', cleaned)
-    cleaned = re.sub(r'\b(?:in|with)\b', ' ', cleaned)
-    cleaned = re.sub(r'[^\w]+', ' ', cleaned, flags=re.UNICODE).replace('_', ' ')
-    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    cleaned = _RE_CAT_PREFIX.sub('', cleaned)
+    cleaned = _RE_HONS.sub('honours', cleaned)
+    cleaned = _RE_AI.sub('artificial intelligence', cleaned)
+    cleaned = _RE_ML.sub('machine learning', cleaned)
+    cleaned = _RE_IN_WITH.sub(' ', cleaned)
+    cleaned = _RE_NON_WORD.sub(' ', cleaned).replace('_', ' ')
+    cleaned = _RE_MULTI_SPACE.sub(' ', cleaned).strip()
     if not cleaned and deg_tag:
         cleaned = deg_tag
     return deg_tag, cleaned
 
 
+@lru_cache(maxsize=16384)
 def canonicalize_course_url(url: str) -> str:
     raw = (url or '').strip()
     if not raw:
@@ -117,7 +132,7 @@ def canonicalize_course_url(url: str) -> str:
     netloc = parsed.netloc.lower()
     if netloc.startswith('www.'):
         netloc = netloc[4:]
-    path = re.sub(r'/+', '/', parsed.path or '/').rstrip('/') or '/'
+    path = _RE_SLASHES.sub('/', parsed.path or '/').rstrip('/') or '/'
     drop_params = {'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'fbclid', 'gclid', 'ref'}
     kept_q = [
         (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=False)

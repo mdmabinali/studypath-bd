@@ -127,7 +127,7 @@ def _compiled_subject_scan_patterns():
     return cand_re, cand_to_canon, abbr_re, abbr_to_canon
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=16384)
 def _extract_candidate_subjects_cached(text: str) -> tuple[str, ...]:
     """Split requirement prose/lists and extract all recognized canonical subjects (cached)."""
     if not text:
@@ -173,9 +173,19 @@ def _extract_candidate_subjects_from_text(text: str) -> list[str]:
     return list(_extract_candidate_subjects_cached(text or ''))
 
 
+_RE_MOD_PREREQ = re.compile(r'\b(module|programming|calculus|linear algebra|statistics|coursework|credit|unit)\b', re.I)
+_RE_ANY_DISC = re.compile(r'\b(any\s+discipline|any\s+subject|from\s+any\s+background|all\s+disciplines|any\s+undergraduate\s+degree)\b')
+_RE_CONVERSION = re.compile(r'\b(conversion\s+course|conversion\s+programme|conversion\s+master|non-computing\s+graduates|no\s+prior\s+computing)\b')
+_RE_CASE_BY_CASE = re.compile(r'\b(case[\s-]+by[\s-]+case|considered\s+individually)\b')
+_RE_WORK_EXP = re.compile(r'\b(\d+\+?\s*years?.*\bexperience\b|\bwork\s+experience\b|\bprofessional\s+experience\b)\b')
+_RE_PORTFOLIO = re.compile(r'\b(portfolio|design\s+folio|audition|showreel)\b')
+_COURSE_SUBJECT_RULE_CACHE = {}
+
+
 def clear_subject_matcher_cache():
     _compiled_subject_scan_patterns.cache_clear()
     _extract_candidate_subjects_cached.cache_clear()
+    _COURSE_SUBJECT_RULE_CACHE.clear()
 
 
 def extract_course_subject_rules(course, academic_requirements=None) -> dict:
@@ -184,6 +194,37 @@ def extract_course_subject_rules(course, academic_requirements=None) -> dict:
     Never invents conversion/any-discipline permissions if unverified.
     """
     reqs = list(academic_requirements or [])
+    req_sig = tuple(
+        (
+            r.pk,
+            r.verification_status,
+            r.any_discipline,
+            r.conversion_course,
+            r.case_by_case,
+            r.required_degree_subject,
+            r.accepted_subjects,
+            r.required_subjects,
+            tuple(r.accepted_disciplines or ()),
+            tuple(r.related_disciplines or ()),
+        )
+        for r in reqs
+    )
+    cache_key = (
+        getattr(course, 'pk', None),
+        course.name or '',
+        getattr(course, 'subject_area', '') or '',
+        getattr(course, 'specialization', '') or '',
+        course.academic_background_requirements or '',
+        course.subject_prerequisites or '',
+        course.additional_requirements or '',
+        course.official_source_url or '',
+        getattr(course, 'entry_requirements_source_url', '') or '',
+        req_sig,
+    )
+    cached_rule = _COURSE_SUBJECT_RULE_CACHE.get(cache_key)
+    if cached_rule is not None:
+        return dict(cached_rule)
+
     accepted_subjects = []
     related_subjects = []
     required_modules = []
@@ -228,7 +269,7 @@ def extract_course_subject_rules(course, academic_requirements=None) -> dict:
             req.prerequisite_requirements.strip() != (course.academic_background_requirements or '').strip()
         ):
             # Only treat as extra module prerequisites if distinct from general degree description
-            if re.search(r'\b(module|programming|calculus|linear algebra|statistics|coursework|credit|unit)\b', req.prerequisite_requirements, re.I):
+            if _RE_MOD_PREREQ.search(req.prerequisite_requirements):
                 required_modules.append(req.prerequisite_requirements)
         for item in (req.accepted_disciplines or []):
             norm = normalize_subject(str(item))
@@ -261,15 +302,15 @@ def extract_course_subject_rules(course, academic_requirements=None) -> dict:
                 accepted_subjects.append(subj)
 
     combined_rule_text = ' '.join(filter(None, [course_text_blob, ' '.join(supporting_excerpts)])).lower()
-    if re.search(r'\b(any\s+discipline|any\s+subject|from\s+any\s+background|all\s+disciplines|any\s+undergraduate\s+degree)\b', combined_rule_text):
+    if _RE_ANY_DISC.search(combined_rule_text):
         any_discipline = True
-    if re.search(r'\b(conversion\s+course|conversion\s+programme|conversion\s+master|non-computing\s+graduates|no\s+prior\s+computing)\b', combined_rule_text):
+    if _RE_CONVERSION.search(combined_rule_text):
         conversion_course = True
-    if re.search(r'\b(case[\s-]+by[\s-]+case|considered\s+individually)\b', combined_rule_text):
+    if _RE_CASE_BY_CASE.search(combined_rule_text):
         case_by_case = True
-    if not work_experience and re.search(r'\b(\d+\+?\s*years?.*\bexperience\b|\bwork\s+experience\b|\bprofessional\s+experience\b)\b', combined_rule_text):
+    if not work_experience and _RE_WORK_EXP.search(combined_rule_text):
         work_experience = 'Relevant work experience noted in official entry requirements'
-    if not portfolio_req and re.search(r'\b(portfolio|design\s+folio|audition|showreel)\b', combined_rule_text):
+    if not portfolio_req and _RE_PORTFOLIO.search(combined_rule_text):
         portfolio_req = 'Portfolio / creative submission may be required'
 
     # Program title / subject_area baseline signal (lowest precedence, explicitly tagged as title-inferred)
@@ -283,11 +324,9 @@ def extract_course_subject_rules(course, academic_requirements=None) -> dict:
                 if subj not in title_subjects:
                     title_subjects.append(subj)
 
-    # Known MBA / TESOL heuristic only when rule text supports or MBA work-experience is published;
-    # otherwise MBA still accepts Business/any_discipline only if verified, or MBA title signals Business & Management
     is_explicit_rule = bool(reqs or course.academic_background_requirements or course.subject_prerequisites or any_discipline or conversion_course)
 
-    return {
+    result = {
         'is_explicit_rule': is_explicit_rule,
         'verified_rule': verified_rule and is_explicit_rule,
         'accepted_subjects': accepted_subjects,
@@ -304,6 +343,10 @@ def extract_course_subject_rules(course, academic_requirements=None) -> dict:
         'source_urls': list(dict.fromkeys(u for u in source_urls if u)),
         'evidence_ids': evidence_ids,
     }
+    if len(_COURSE_SUBJECT_RULE_CACHE) >= 16384:
+        _COURSE_SUBJECT_RULE_CACHE.clear()
+    _COURSE_SUBJECT_RULE_CACHE[cache_key] = result
+    return dict(result)
 
 
 def evaluate_subject_match(student_profile, course, academic_requirements=None) -> dict:

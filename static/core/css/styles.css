@@ -2068,22 +2068,134 @@ button {
   font-size: 12.5px;
 }
 
-@media (max-width: 560px) {
+.elig-cat-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.elig-cat-pill,
+.compare-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  line-height: 1.3;
+}
+
+.elig-cat-pill.is-green,
+.compare-status-pill.is-green {
+  background: #ecfdf3;
+  color: #0f6239;
+  border-color: #b7ebd0;
+}
+
+.elig-cat-pill.is-amber,
+.compare-status-pill.is-amber {
+  background: #fff8eb;
+  color: #8a4b08;
+  border-color: #f6d59c;
+}
+
+.elig-cat-pill.is-red,
+.compare-status-pill.is-red {
+  background: #fef2f2;
+  color: #991b1b;
+  border-color: #fecaca;
+}
+
+.elig-cat-pill.is-grey,
+.compare-status-pill.is-grey {
+  background: #f3f5f8;
+  color: #4b5563;
+  border-color: #d9e0ea;
+}
+
+.elig-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.elig-dot.is-green { background: #16a34a; }
+.elig-dot.is-amber { background: #d97706; }
+.elig-dot.is-red { background: #dc2626; }
+.elig-dot.is-grey { background: #6b7280; }
+
+.compare-reason {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #5b6d8c;
+  font-weight: 400;
+}
+
+.compare-src-link {
+  color: #2651d1;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.compare-src-link:hover {
+  text-decoration: underline;
+}
+
+.compare-muted {
+  color: #8a98b0;
+}
+
+@media (max-width: 640px) {
   .elig-panel {
     padding: 14px 12px;
   }
 
-  .compare-table {
-    table-layout: fixed;
-    width: 100%;
+  .compare-table thead {
+    display: none;
   }
 
-  .compare-table th,
+  .compare-table,
+  .compare-table tbody,
+  .compare-table tr,
   .compare-table td {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .compare-table tr {
+    border: 1px solid #e2eaf7;
+    border-radius: 10px;
+    background: #ffffff;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+  }
+
+  .compare-table td {
+    border-bottom: 1px dashed #edf2fa;
+    padding: 5px 0;
+    font-size: 12px;
     overflow-wrap: anywhere;
     word-break: break-word;
-    padding: 5px 4px;
-    font-size: 10.5px;
+  }
+
+  .compare-table td:last-child {
+    border-bottom: none;
+  }
+
+  .compare-table td::before {
+    content: attr(data-label) ": ";
+    font-weight: 700;
+    font-size: 11px;
+    color: #5c6e8e;
+    display: inline-block;
+    margin-right: 4px;
   }
 }
 
