@@ -436,8 +436,31 @@ for (const id of ['bachelor', 'bachelorYear', 'bachelorSubject']) {
 
   function closeList() {
     listbox.hidden = true;
+    listbox.classList.remove('is-up');
+    listbox.style.maxHeight = '';
     input.setAttribute('aria-expanded', 'false');
     activeIndex = -1;
+  }
+
+  function positionList() {
+    if (listbox.hidden) return;
+    const inputRect = input.getBoundingClientRect();
+    const navEl = document.querySelector('nav.nav, header');
+    const topGuard = navEl ? Math.max(navEl.getBoundingClientRect().bottom + 8, 12) : 12;
+    const form = input.closest('form');
+    const footEl = form ? form.querySelector('.formfoot') : null;
+    const footerGuard = footEl ? footEl.getBoundingClientRect().top - 10 : window.innerHeight - 12;
+    const maxBottom = Math.min(window.innerHeight - 12, footerGuard);
+    const spaceBelow = Math.floor(maxBottom - (inputRect.bottom + 6));
+    const spaceAbove = Math.floor((inputRect.top - 6) - topGuard);
+
+    if (spaceBelow < 150 && spaceAbove > spaceBelow) {
+      listbox.classList.add('is-up');
+      listbox.style.maxHeight = `${Math.max(100, Math.min(220, spaceAbove))}px`;
+    } else {
+      listbox.classList.remove('is-up');
+      listbox.style.maxHeight = `${Math.max(96, Math.min(220, spaceBelow))}px`;
+    }
   }
 
   function selectItem(item) {
@@ -461,6 +484,7 @@ for (const id of ['bachelor', 'bachelorYear', 'bachelorSubject']) {
     `).join('');
     listbox.hidden = false;
     input.setAttribute('aria-expanded', 'true');
+    positionList();
   }
 
   function setActive(nextIdx) {
@@ -514,8 +538,30 @@ for (const id of ['bachelor', 'bachelorYear', 'bachelorSubject']) {
   });
 
   input.addEventListener('blur', () => {
-    blurTimer = setTimeout(closeList, 140);
+    blurTimer = setTimeout(closeList, 90);
   });
+
+  document.addEventListener('pointerdown', e => {
+    if (listbox.hidden) return;
+    if (!e.target.closest('.subject-combobox')) {
+      closeList();
+    }
+  });
+
+  document.addEventListener('focusin', e => {
+    if (listbox.hidden) return;
+    if (!e.target.closest('.subject-combobox')) {
+      closeList();
+    }
+  });
+
+  const parentForm = input.closest('form');
+  if (parentForm) {
+    parentForm.addEventListener('submit', closeList);
+  }
+
+  window.addEventListener('resize', positionList);
+  window.addEventListener('scroll', positionList, { passive: true });
 })();
 
 function countryLandmarkSvg(slug) {

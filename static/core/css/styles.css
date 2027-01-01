@@ -2340,14 +2340,21 @@ button {
   top: calc(100% + 6px);
   left: 0;
   right: 0;
-  max-height: 260px;
+  max-height: 220px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: #ffffff;
   border: 1px solid #d5e0f4;
   border-radius: 12px;
   box-shadow: 0 14px 32px rgba(24, 48, 96, 0.14);
   z-index: 40;
   padding: 6px;
+}
+
+.subject-dropdown.is-up {
+  top: auto;
+  bottom: calc(100% + 6px);
+  box-shadow: 0 -14px 32px rgba(24, 48, 96, 0.14);
 }
 
 .subject-option {
@@ -2378,6 +2385,19 @@ button {
   font-weight: 600;
   color: #6f809e;
   white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .subject-option {
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    padding: 8px 10px;
+    font-size: 12.5px;
+  }
+
+  .subject-option-disc {
+    white-space: normal;
+  }
 }
 
 .subject-match-pill {

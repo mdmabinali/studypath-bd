@@ -5673,6 +5673,54 @@ class Phase61ImprovementsAndPerformanceTests(TestCase):
         self.assertIn('missing_university_information', ev)
 
 
+class Phase7BPreviewIsolationTests(TestCase):
+    def test_vercel_preview_fails_closed_without_distinct_staging_url(self):
+        import importlib
+        import os
+        import studypath_project.settings as sp_settings
+
+        base_keys = (
+            'VERCEL', 'VERCEL_ENV', 'DJANGO_SECRET_KEY', 'DATABASE_URL', 'POSTGRES_URL',
+            'STAGING_PREVIEW_DATABASE_URL', 'STAGING_DATABASE_URL', 'STUDYPATH_USE_STAGING_DB',
+            'STUDYPATH_STAGING_DB_NAME',
+        )
+        saved = {k: os.environ.get(k) for k in base_keys}
+        try:
+            for k in base_keys:
+                os.environ.pop(k, None)
+
+            # 1) Preview without staging URL must fail closed rather than use production DATABASE_URL
+            os.environ.update({
+                'VERCEL': '1',
+                'VERCEL_ENV': 'preview',
+                'DJANGO_SECRET_KEY': 'test-preview-secret',
+                'DATABASE_URL': 'postgresql://prod_u:prod_p@prod-host/neondb?sslmode=require',
+            })
+            with self.assertRaises(RuntimeError):
+                importlib.reload(sp_settings)
+
+            # 2) Preview with staging URL equal to production URL must fail closed
+            os.environ['STAGING_PREVIEW_DATABASE_URL'] = 'postgresql://prod_u:prod_p@prod-host/neondb?sslmode=require'
+            with self.assertRaises(RuntimeError):
+                importlib.reload(sp_settings)
+
+            # 3) Preview with isolated staging URL selects preview-postgres & staging DB name
+            os.environ['STAGING_PREVIEW_DATABASE_URL'] = 'postgresql://stage_u:stage_p@stage-host/neondb?sslmode=require'
+            os.environ['STUDYPATH_STAGING_DB_NAME'] = 'studypath_rehearsal_empty'
+            importlib.reload(sp_settings)
+            self.assertEqual(sp_settings.STUDYPATH_ENV_LABEL, 'preview-postgres')
+            self.assertEqual(sp_settings.DATABASES['default']['NAME'], 'studypath_rehearsal_empty')
+            self.assertEqual(sp_settings.DATABASES['default']['HOST'], 'stage-host')
+        finally:
+            for k, val in saved.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+            importlib.reload(sp_settings)
+
+
+
 
 
 

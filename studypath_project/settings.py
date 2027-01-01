@@ -17,7 +17,9 @@ import dj_database_url
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
-IS_VERCEL = os.environ.get('VERCEL') == '1' or bool(os.environ.get('VERCEL_ENV'))
+VERCEL_ENV = os.environ.get('VERCEL_ENV', '').strip().lower()
+IS_VERCEL = os.environ.get('VERCEL') == '1' or bool(VERCEL_ENV)
+IS_VERCEL_PREVIEW = IS_VERCEL and VERCEL_ENV == 'preview'
 
 
 # Quick-start development settings - unsuitable for production
@@ -37,8 +39,9 @@ if not DEBUG and IS_VERCEL and SECRET_KEY == _INSECURE_DEV_SECRET:
     raise RuntimeError('DJANGO_SECRET_KEY environment variable must be set when running in Vercel production.')
 
 ALLOWED_HOSTS = ['127.0.0.1', 'localhost', '.vercel.app', '.vercel.live']
-if os.environ.get('VERCEL_URL'):
-    ALLOWED_HOSTS.append(os.environ['VERCEL_URL'])
+for _vercel_host_env in ('VERCEL_URL', 'VERCEL_BRANCH_URL'):
+    if os.environ.get(_vercel_host_env):
+        ALLOWED_HOSTS.append(os.environ[_vercel_host_env])
 if os.environ.get('DJANGO_ALLOWED_HOSTS'):
     ALLOWED_HOSTS.extend(
         host.strip()
@@ -47,8 +50,9 @@ if os.environ.get('DJANGO_ALLOWED_HOSTS'):
     )
 
 CSRF_TRUSTED_ORIGINS = ['https://*.vercel.app', 'https://*.vercel.live']
-if os.environ.get('VERCEL_URL'):
-    CSRF_TRUSTED_ORIGINS.append(f"https://{os.environ['VERCEL_URL']}")
+for _vercel_origin_env in ('VERCEL_URL', 'VERCEL_BRANCH_URL'):
+    if os.environ.get(_vercel_origin_env):
+        CSRF_TRUSTED_ORIGINS.append(f"https://{os.environ[_vercel_origin_env]}")
 
 
 # Application definition
@@ -120,13 +124,31 @@ def _load_staging_env_url():
 
 
 USE_STAGING_DB = (not IS_VERCEL) and (os.environ.get('STUDYPATH_USE_STAGING_DB') == '1')
+PREVIEW_DATABASE_URL = (
+    os.environ.get('STAGING_PREVIEW_DATABASE_URL') or os.environ.get('STAGING_DATABASE_URL') or ''
+).strip()
 STAGING_DATABASE_URL = _load_staging_env_url() if USE_STAGING_DB else ''
 PRODUCTION_DATABASE_URL = os.environ.get('DATABASE_URL') or os.environ.get('POSTGRES_URL')
-DATABASE_URL = STAGING_DATABASE_URL if USE_STAGING_DB else PRODUCTION_DATABASE_URL
-if USE_STAGING_DB and not STAGING_DATABASE_URL:
-    raise RuntimeError(
-        'STUDYPATH_USE_STAGING_DB=1 is set, but STAGING_DATABASE_URL is empty or placeholder in .env.staging.local.'
-    )
+
+if IS_VERCEL_PREVIEW:
+    if not PREVIEW_DATABASE_URL:
+        raise RuntimeError(
+            'Vercel Preview requires STAGING_PREVIEW_DATABASE_URL or STAGING_DATABASE_URL targeting the isolated staging database; '
+            'refusing to connect Preview to production DATABASE_URL.'
+        )
+    if PRODUCTION_DATABASE_URL and PREVIEW_DATABASE_URL == PRODUCTION_DATABASE_URL:
+        raise RuntimeError(
+            'Vercel Preview staging database URL matches production DATABASE_URL; aborting for isolation.'
+        )
+    DATABASE_URL = PREVIEW_DATABASE_URL
+elif USE_STAGING_DB:
+    if not STAGING_DATABASE_URL:
+        raise RuntimeError(
+            'STUDYPATH_USE_STAGING_DB=1 is set, but STAGING_DATABASE_URL is empty or placeholder in .env.staging.local.'
+        )
+    DATABASE_URL = STAGING_DATABASE_URL
+else:
+    DATABASE_URL = PRODUCTION_DATABASE_URL
 
 CUSTOM_SQLITE_PATH = os.environ.get('DJANGO_SQLITE_PATH', '').strip()
 if DATABASE_URL:
@@ -137,10 +159,15 @@ if DATABASE_URL:
         ssl_require=True,
     )
     staging_db_name = os.environ.get('STUDYPATH_STAGING_DB_NAME', '').strip()
-    if USE_STAGING_DB and staging_db_name:
+    if (USE_STAGING_DB or IS_VERCEL_PREVIEW) and staging_db_name:
         db_cfg['NAME'] = staging_db_name
     DATABASES = {'default': db_cfg}
-    STUDYPATH_ENV_LABEL = 'staging-postgres' if USE_STAGING_DB else 'production-postgres'
+    if IS_VERCEL_PREVIEW:
+        STUDYPATH_ENV_LABEL = 'preview-postgres'
+    elif USE_STAGING_DB:
+        STUDYPATH_ENV_LABEL = 'staging-postgres'
+    else:
+        STUDYPATH_ENV_LABEL = 'production-postgres'
 else:
     sqlite_target = (
         Path('/tmp/studypath_db.sqlite3')
