@@ -377,6 +377,8 @@ def audit_and_clean_course_names(apply=True):
                     c.official_course_name = new_name[:255]
                 c.save(update_fields=['name', 'official_course_name', 'updated_at'])
             for c, reason in quarantined_list:
+                if any(resolve_field_policy(c, f)[0] == POLICY_LOCKED for f in ('name', 'is_approved')):
+                    continue
                 _record_correction(c, 'name', c.name, '[QUARANTINED]', f'Quarantined non-academic entry: {reason}')
                 c.is_approved = False
                 c.save(update_fields=['is_approved', 'updated_at'])

@@ -22,6 +22,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from .course_title_rules import non_program_reason, without_icons, clean_program_title
 from .models import (
     AcademicRequirement,
     Course,
@@ -150,11 +151,24 @@ NON_PROGRAM_URL_SUBSTRINGS = (
     '/policies/',
     '/policy/',
     '/staff-',
+    '/faculty-and-staff/',
     '/unilife/',
     '/study-levels-explained',
     '/news/',
+    '/news-old/',
     '/events/',
+    '/masters-events',
     '/blog/',
+    '/start-your-application',
+    '/student-stories',
+    '/capsule-stories/',
+    '/our-people/students-and-alumni',
+    '/students/library',
+    '/students/counseling',
+    '/students/housing',
+    '/records/certificate_request',
+    '/academics/calendar',
+    '/study/apply/honours',
 )
 
 GENERIC_HUB_EXACT_TITLES = frozenset({
@@ -188,7 +202,7 @@ COURSE_TITLE_NOISE_RE = re.compile(
 
 def clean_course_title(raw_title):
     """Strip navigation/button/service badge contamination while keeping real academic titles intact."""
-    cleaned = re.sub(r'[\r\n\t]+', ' ', unescape(raw_title or ''))
+    cleaned = re.sub(r'[\r\n\t]+', ' ', without_icons(raw_title))
     cleaned = re.sub(r'\s+', ' ', cleaned).strip(' -|:•')
     # Strip trailing UCAS/directory promo cards embedded in course links (e.g. "Accounting (BA Hons) Undergraduate UCAS code: NN41 Study ...")
     cleaned = re.split(
@@ -241,6 +255,9 @@ def validate_academic_program(title, source_url='', program_code='', overview=''
 
     if not clean_title:
         return False, 'Missing program title'
+    reason = non_program_reason(clean_title, source_url=source_url)
+    if reason:
+        return False, reason
     if lower in GENERIC_LISTING_NAV_LABELS or lower in GENERIC_HUB_EXACT_TITLES:
         return False, f"Generic hub label '{clean_title}'"
     if any(marker in lower for marker in NON_PROGRAM_TITLE_MARKERS):
@@ -815,6 +832,8 @@ class _SimplePageParser(HTMLParser):
 
         self._skip_depth = 0
         self._chrome_depth = 0
+        self._faq_depth = 0
+        self._tag_faq_stack = []
         self._in_h1 = False
         self._in_title = False
         self._in_ld_json = False
@@ -826,6 +845,17 @@ class _SimplePageParser(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attr_map = dict(attrs)
         tag = tag.lower()
+        itemtype = (attr_map.get('itemtype') or '').lower()
+        class_id_blob = f"{attr_map.get('class') or ''} {attr_map.get('id') or ''}".lower()
+        is_faq_el = (
+            'faqpage' in itemtype
+            or 'schema.org/question' in itemtype
+            or bool(re.search(r'\bfaqs?\b|frequently[-_]asked', class_id_blob))
+        )
+        if tag not in ('meta', 'link', 'br', 'hr', 'img', 'input', 'source'):
+            self._tag_faq_stack.append(is_faq_el)
+            if is_faq_el:
+                self._faq_depth += 1
 
         if tag == 'meta' and (attr_map.get('name') or '').lower() == 'description':
             if not self.meta_description:
@@ -854,6 +884,13 @@ class _SimplePageParser(HTMLParser):
                 'href': attr_map.get('href', ''),
                 'rel': (attr_map.get('rel') or '').lower(),
                 'in_nav': self._in_nav,
+                'in_faq': self._faq_depth > 0,
+                'is_control': (
+                    (attr_map.get('role') or '').lower() == 'button'
+                    or 'aria-expanded' in attr_map
+                    or 'aria-controls' in attr_map
+                    or (attr_map.get('data-bs-toggle') or attr_map.get('data-toggle') or '').lower() == 'collapse'
+                ),
             }
             self._current_link_text = []
 
@@ -865,6 +902,9 @@ class _SimplePageParser(HTMLParser):
 
     def handle_endtag(self, tag):
         tag = tag.lower()
+        if self._tag_faq_stack and tag not in ('meta', 'link', 'br', 'hr', 'img', 'input', 'source'):
+            if self._tag_faq_stack.pop() and self._faq_depth > 0:
+                self._faq_depth -= 1
         if tag == 'script':
             if self._in_ld_json:
                 self._in_ld_json = False
@@ -1127,12 +1167,18 @@ def _extract_courses_from_listing_page(html_body, page_url, university_url='', l
     for link in parser.links:
         if len(candidates) >= limit:
             break
-        raw_text = re.sub(r'\s+', ' ', link.get('text') or '').strip()
+        if link.get('in_faq'):
+            continue
+        if link.get('is_control') and (link.get('href') or '').strip().startswith(('#', 'javascript:')):
+            continue
+        raw_text = without_icons(link.get('text'))
+        if non_program_reason(raw_text):
+            continue
         if len(raw_text) < 6 or len(raw_text) > 260:
             continue
         href = link.get('href') or ''
         abs_url = _normalize_url(urljoin(page_url, href))
-        if not abs_url:
+        if not abs_url or non_program_reason(raw_text, source_url=abs_url):
             continue
         if university_url and not _same_domain(abs_url, university_url):
             continue
@@ -1180,6 +1226,8 @@ def _extract_json_ld_course(json_ld_blocks):
             if not isinstance(item, dict):
                 continue
             item_type = str(item.get('@type', '')).lower()
+            if any(bad in item_type for bad in ('faqpage', 'question', 'answer', 'newsarticle', 'blogposting')):
+                continue
             if 'course' in item_type or 'educationaloccupationalprogram' in item_type:
                 return item
     return None
@@ -2264,6 +2312,8 @@ def quarantine_invalid_courses(apply=True):
     if apply and flagged:
         with transaction.atomic():
             for c, reason in flagged:
+                if any(resolve_field_policy(c, f)[0] == POLICY_LOCKED for f in ('name', 'is_approved')):
+                    continue
                 c.is_approved = False
                 c.save(update_fields=['is_approved', 'updated_at'])
                 CourseSyncDraft.objects.get_or_create(
@@ -2721,6 +2771,12 @@ def _create_or_apply_field_changes(
         sync_settings = SyncSettings.get_solo()
 
     confidence_map = extracted.get('_confidence', {})
+    is_valid_prog, invalid_prog_reason = validate_academic_program(
+        extracted.get('name', ''),
+        source_url=extracted.get('official_source_url', ''),
+    )
+    if not is_valid_prog:
+        return SourceCheckLog.OUTCOME_SKIPPED, existing_course, 0, 0
     verif_status, conflicts, extra_warnings = validate_and_classify_course_data(university, extracted)
     all_warnings = list(warnings or []) + extra_warnings + conflicts
 
@@ -2790,6 +2846,14 @@ def _create_or_apply_field_changes(
 
         if not existing_course.is_approved:
             existing_course.save(update_fields=['last_checked_at', 'source_check_missing'])
+            # Quarantined records must not be re-proposed unless fixed cleanly and unlocked
+            was_quarantined = CourseChangeHistory.objects.filter(
+                course=existing_course,
+                field_name='is_approved',
+                new_value='False',
+            ).exists()
+            if was_quarantined or non_program_reason(existing_course.name, existing_course.official_source_url):
+                return SourceCheckLog.OUTCOME_SKIPPED, existing_course, 0, 0
             diffs = _compute_diff_summary(existing_course, extracted)
             if not diffs:
                 return SourceCheckLog.OUTCOME_UNCHANGED, existing_course, 0, 0
@@ -3671,6 +3735,16 @@ def approve_sync_drafts(drafts_queryset, reviewer):
                 if val is not None and val != '':
                     setattr(course, field, val)
 
+            if non_program_reason(course.name, course.official_source_url):
+                continue
+            if course.pk and not course.is_approved and CourseChangeHistory.objects.filter(
+                course=course,
+                field_name='is_approved',
+                new_value='False',
+                reason__icontains='FAQ audit',
+            ).exists():
+                continue
+            course.name = without_icons(course.name)
             course.is_approved = True
             course.is_active = True
             course.is_demo = False

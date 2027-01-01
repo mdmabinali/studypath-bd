@@ -157,17 +157,28 @@ def is_detail_course_url(canonical_url: str, university=None) -> bool:
 
 
 def course_completeness_score(course) -> tuple:
-    has_code = 1 if (course.program_code or '').strip() else 0
-    has_detail = 1 if is_detail_course_url(canonicalize_course_url(course.official_source_url), getattr(course, 'university', None)) else 0
+    deferred = course.get_deferred_fields() if hasattr(course, 'get_deferred_fields') else set()
+    has_code = 1 if 'program_code' not in deferred and (course.program_code or '').strip() else 0
+    has_detail = (
+        1
+        if 'official_source_url' not in deferred
+        and is_detail_course_url(canonicalize_course_url(course.official_source_url), getattr(course, 'university', None))
+        else 0
+    )
     detail_score = sum([
-        2 if course.tuition_fee is not None else 0,
-        2 if course.min_ielts_overall is not None else 0,
-        1 if course.min_pte_overall is not None else 0,
-        2 if (course.academic_background_requirements or '').strip() else 0,
-        1 if (course.intake or '').strip() else 0,
-        1 if (course.duration or '').strip() else 0,
-        1 if (course.course_overview or '').strip() else 0,
-        1 if (course.min_bachelor_cgpa is not None or course.min_hsc_gpa is not None) else 0,
+        2 if 'tuition_fee' not in deferred and course.tuition_fee is not None else 0,
+        2 if 'min_ielts_overall' not in deferred and course.min_ielts_overall is not None else 0,
+        1 if 'min_pte_overall' not in deferred and course.min_pte_overall is not None else 0,
+        2 if 'academic_background_requirements' not in deferred and (course.academic_background_requirements or '').strip() else 0,
+        1 if 'intake' not in deferred and (course.intake or '').strip() else 0,
+        1 if 'duration' not in deferred and (course.duration or '').strip() else 0,
+        1 if 'course_overview' not in deferred and (course.course_overview or '').strip() else 0,
+        1
+        if (
+            ('min_bachelor_cgpa' not in deferred and course.min_bachelor_cgpa is not None)
+            or ('min_hsc_gpa' not in deferred and course.min_hsc_gpa is not None)
+        )
+        else 0,
     ])
     # Penalize noisy scraped UI chrome names ("Favourite ... Learn more")
     clean_title_bonus = 0 if re.search(r'^(?:favourite\s+)|learn\s+more$', course.name or '', re.I) else 1

@@ -82,14 +82,40 @@ def _profile_cache_token(student_profile):
 def invalidate_public_catalog_cache():
     cache.delete(PUBLIC_CATALOG_CACHE_KEY)
     cache.delete(PUBLIC_COUNTRIES_CACHE_KEY)
+    _SUMMARY_SNAPSHOT_MEM.clear()
     ver = cache.get(PUBLIC_CATALOG_VERSION_KEY) or 1
     cache.set(PUBLIC_CATALOG_VERSION_KEY, int(ver) + 1, None)
 
 
+_WHITE_LOGO_HINT_RE = re.compile(r'(?:[-_]white(?:[-_.]|$)|mono[_-]white|white[_-]header|white[_-]text|[-_]light\.)', re.I)
+
+
+def _hex_is_light(color_token):
+    tok = color_token.strip().lower()
+    if tok in ('white', '#fff', '#ffffff', '#fefefe', '#fafafa', '#f8f8f8', '#f4b142'):
+        return True
+    if not tok.startswith('#'):
+        return False
+    hex_part = tok[1:]
+    if len(hex_part) == 3:
+        hex_part = ''.join(ch * 2 for ch in hex_part)
+    if len(hex_part) < 6:
+        return False
+    try:
+        r, g, b = int(hex_part[0:2], 16), int(hex_part[2:4], 16), int(hex_part[4:6], 16)
+    except ValueError:
+        return False
+    luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+    return luminance >= 0.72
+
+
 @lru_cache(maxsize=512)
-def _resolve_logo_surface(logo_url):
-    """Detect light/white-only SVG assets so UI renders a dark-neutral container without altering logos."""
+def _resolve_logo_surface(logo_url, raw_logo_url=''):
+    """Detect light/white-only SVG or white-brand PNG/JPG assets so UI renders a dark container without altering logos."""
     val = (logo_url or '').strip()
+    raw = (raw_logo_url or '').strip()
+    if _WHITE_LOGO_HINT_RE.search(val) or _WHITE_LOGO_HINT_RE.search(raw):
+        return 'dark'
     if not val.lower().endswith('.svg') or '/logos/' not in val:
         return 'light'
     rel = val.split('/logos/', 1)[-1].split('?', 1)[0].strip('/\\')
@@ -114,13 +140,35 @@ def _resolve_logo_surface(logo_url):
                 )
                 if m.lower() != 'none'
             }
-            light_tokens = {'#fff', '#ffffff', 'white', '#fefefe', '#fafafa', '#f8f8f8', '#f4b142'}
-            if fills and fills.issubset(light_tokens):
+            if fills and all(_hex_is_light(f) for f in fills):
                 return 'dark'
             if not fills and ('#fff' in txt.lower() or '#ffffff' in txt.lower()):
                 return 'dark'
             return 'light'
     return 'light'
+
+
+def _applicable_application_portal_url(url, degree_level='', course_name=''):
+    """Suppress degree-mismatched or accommodation URLs (e.g. honours-only portal on Master's view)."""
+    val = (url or '').strip()
+    if not val:
+        return ''
+    low = val.lower()
+    if '/accommodation' in low:
+        return ''
+    title_low = (course_name or '').lower()
+    deg_low = (degree_level or '').lower()
+    if re.search(r'/(?:phd|doctorate|hdr|higher-degree-research|apply-research-degree)(?:/|$|\?)', low):
+        if deg_low in ('bachelors', 'masters'):
+            return ''
+    if re.search(r'/(?:honours|honors)(?:/|$|\?)', low):
+        if deg_low == 'masters' or (title_low and 'honour' not in title_low and 'honor' not in title_low):
+            return ''
+    if deg_low == 'bachelors' and re.search(r'/(?:masters?|postgraduate|apply-postgraduate)(?:/|$|\?)', low):
+        return ''
+    if deg_low == 'masters' and re.search(r'/(?:undergraduate|apply-undergraduate)(?:/|$|\?)', low):
+        return ''
+    return val
 
 
 def _get_countries_data():
@@ -321,7 +369,11 @@ def _serialize_course(course, university_scholarships=None, eligibility=None):
         'entry_requirements_source_url': course.entry_requirements_source_url,
         'english_requirements_source_url': course.english_requirements_source_url,
         'scholarship_source_url': course.scholarship_source_url,
-        'application_portal_url': course.application_portal_url,
+        'application_portal_url': _applicable_application_portal_url(
+            course.application_portal_url,
+            degree_level=course.degree_level,
+            course_name=course.name,
+        ),
         'verification_date': course.verification_date.isoformat() if course.verification_date else '',
         'is_verified': course.is_verified,
         'is_demo': course.is_demo,
@@ -329,7 +381,7 @@ def _serialize_course(course, university_scholarships=None, eligibility=None):
     }
 
 
-def _serialize_university_dict(u, relevant_courses, scholarships, campuses, uni_rec, include_courses=True):
+def _serialize_university_dict(u, relevant_courses, scholarships, campuses, uni_rec, include_courses=True, target_degree=''):
     course_evals = uni_rec['course_evaluations'] if uni_rec else {}
     aliases = [a.alias_name for a in getattr(u, 'all_aliases', [])]
     resolved_logo = static(u.logo_storage_path) if getattr(u, 'logo_storage_path', '') else u.logo_url
@@ -344,12 +396,15 @@ def _serialize_university_dict(u, relevant_courses, scholarships, campuses, uni_
         'city': u.city,
         'state_province': u.state_province,
         'logo_url': resolved_logo,
-        'logo_surface': _resolve_logo_surface(resolved_logo),
+        'logo_surface': _resolve_logo_surface(resolved_logo, raw_logo_url=u.logo_url),
         'official_website': u.official_website,
         'official_domain': u.official_domain,
         'admission_website': u.admission_website,
         'international_page_url': u.international_page_url,
-        'application_portal_url': u.application_portal_url,
+        'application_portal_url': _applicable_application_portal_url(
+            u.application_portal_url,
+            degree_level=target_degree,
+        ),
         'recognition_source_name': u.recognition_source_name,
         'recognition_source_url': u.recognition_source_url,
         'qs_ranking': u.qs_ranking,
@@ -744,6 +799,7 @@ def universities_api(request, country_slug=None):
             campuses=campuses,
             uni_rec=uni_rec,
             include_courses=False,
+            target_degree=target_degree,
         )
         for _, u, relevant_courses, scholarships, campuses, uni_rec in page_obj.object_list
     ]
@@ -840,6 +896,7 @@ def university_detail_api(request, slug):
             campuses=campuses,
             uni_rec=uni_rec,
             include_courses=include_courses,
+            target_degree=target_degree or '',
         ),
         'no_english_notice': NO_ENGLISH_NOTICE,
         'admission_disclaimer': ADMISSION_DISCLAIMER,
@@ -890,11 +947,19 @@ def recommendations_summary_api(request):
                 university__is_active=True,
                 university__country__is_active=True,
             ).defer(
+                'course_overview',
                 'required_documents',
                 'scholarship_details',
-                'moi_notes',
                 'additional_mandatory_fees',
                 'application_portal_url',
+                'scholarship_source_url',
+                'official_course_name',
+                'min_pte_band_notes',
+                'application_opening_date',
+                'application_deadline',
+                'initial_deposit',
+                'application_fee',
+                'credit_requirements',
             )
         )
         if courses_list:
@@ -910,7 +975,9 @@ def recommendations_summary_api(request):
             uni_ids = {c.university_id for c in courses_list}
             unis_by_id = {
                 u.id: u
-                for u in University.objects.filter(id__in=uni_ids, is_active=True, country__is_active=True).select_related('country')
+                for u in University.objects.filter(
+                    id__in=uni_ids, is_active=True, country__is_active=True
+                ).select_related('country')
             }
             eng_by_uni = {}
             for er in EnglishRequirement.objects.filter(university_id__in=uni_ids, verification_status='VERIFIED'):
@@ -974,7 +1041,7 @@ def recommendations_summary_api(request):
             retained = uni_rec['retained_courses']
         else:
             uni_rec = None
-            retained = deduplicate_courses_in_memory(courses)
+            retained = courses
         if not retained:
             continue
         bucket['universities_count'] += 1

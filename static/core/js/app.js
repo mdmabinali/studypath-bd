@@ -828,7 +828,13 @@ function renderUniversity() {
     ? `<a href="${escapeHtml(admissionUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(admissionUrl)} ↗</a>`
     : '';
 
-  const applyUrl = safeHttpUrl(currentUni.application_portal_url);
+  const rawUniApplyUrl = safeHttpUrl(currentUni.application_portal_url);
+  const applyUrl = (
+    rawUniApplyUrl
+    && !/\/accommodation\b/i.test(rawUniApplyUrl)
+    && !(studyLevel() === 'masters' && /\/(?:honours|honors|apply-undergraduate|apply-research-degree|phd)(?:\/|$|\?)/i.test(rawUniApplyUrl))
+    && !(studyLevel() === 'bachelors' && /\/(?:masters?|postgraduate|apply-postgraduate|apply-research-degree|phd)(?:\/|$|\?)/i.test(rawUniApplyUrl))
+  ) ? rawUniApplyUrl : '';
   const applyHtml = applyUrl
     ? `<a href="${escapeHtml(applyUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(applyUrl)} ↗</a>`
     : '';
@@ -1157,9 +1163,11 @@ async function renderCourse() {
     : '';
 
   const appLinkRaw = c.application_portal_url || currentUni.application_portal_url || currentUni.admission_website || '';
-  const appLinkClean = /\/accommodation\b/i.test(appLinkRaw) || (c.degree_level === 'bachelors' && /\/masters?\//i.test(appLinkRaw))
-    ? ''
-    : appLinkRaw;
+  const appLinkClean = (
+    /\/accommodation\b/i.test(appLinkRaw)
+    || (c.degree_level === 'bachelors' && /\/(?:masters?|postgraduate|apply-postgraduate|apply-research-degree|phd)(?:\/|$|\?)/i.test(appLinkRaw))
+    || (c.degree_level === 'masters' && /\/(?:honours|honors|apply-undergraduate|apply-research-degree|phd)(?:\/|$|\?)/i.test(appLinkRaw))
+  ) ? '' : appLinkRaw;
   const sourceLinks = [
     ['Official Course Page', safeHttpUrl(c.official_source_url)],
     ['Official Tuition Fee Page', safeHttpUrl(c.tuition_source_url)],

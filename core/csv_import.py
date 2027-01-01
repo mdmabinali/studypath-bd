@@ -496,6 +496,16 @@ def validate_csv_import(
 
         if not course_name:
             row_errors.append('Course name is required.')
+        else:
+            from .course_title_rules import non_program_reason, without_icons
+            course_name = without_icons(course_name)
+            official_source_preview = raw_dict.get('official_source_url', '')
+            if raw_dict.get('is_active', '').strip().lower() not in ('0', 'false', 'no'):
+                invalid_title_reason = non_program_reason(course_name, official_source_preview)
+                if invalid_title_reason:
+                    row_errors.append(
+                        f"Course title rejected ({invalid_title_reason}): '{course_name}'."
+                    )
         if not degree_level:
             row_errors.append(
                 f"Invalid degree_level '{degree_level_raw}'. Use Bachelor's or Master's."

@@ -2,6 +2,7 @@ import re
 from decimal import Decimal
 from urllib.parse import urlparse
 
+from .course_title_rules import non_program_reason, without_icons
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
@@ -1003,6 +1004,12 @@ class Course(models.Model):
         if not self.moi_policy:
             self.moi_policy = self.MOI_UNAVAILABLE
         errors = {}
+
+        if self.is_active and self.is_approved:
+            self.name = without_icons(self.name)
+            reason = non_program_reason(self.name, self.official_source_url)
+            if reason:
+                errors['name'] = reason
 
         if self.requirement_template and self.degree_level:
             if self.requirement_template.degree_level != self.degree_level:
