@@ -1,7 +1,8 @@
-"""Non-destructive idempotent bulk catalog sync from local SQLite snapshot to Production Postgres."""
+"""Non-destructive idempotent bulk catalog sync from local SQLite snapshot to PostgreSQL."""
 
 import json
 import sqlite3
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from django.conf import settings
@@ -10,15 +11,16 @@ from django.db import connection, models, transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 
-from core.course_discovery import resolve_field_policy
 from core.models import (
     AcademicRequirement,
     Campus,
     Country,
     CountryDiscoveryCoverage,
     Course,
+    CourseIntake,
     EnglishRequirement,
     FieldProvenance,
+    FieldSyncPolicy,
     MoiPolicy,
     POLICY_LOCKED,
     Scholarship,
@@ -37,6 +39,11 @@ def _coerce_row_value(field, val):
         return None
     if isinstance(field, models.BooleanField):
         return bool(val)
+    if isinstance(field, models.DecimalField):
+        try:
+            return Decimal(str(val))
+        except (InvalidOperation, ValueError, TypeError):
+            return None
     if isinstance(field, models.DateTimeField) and isinstance(val, str):
         dt = parse_datetime(val.replace(' ', 'T'))
         if dt is not None and timezone.is_naive(dt):
@@ -52,10 +59,45 @@ def _coerce_row_value(field, val):
     return val
 
 
+def _build_fast_lock_lookup(sync_settings):
+    """Preload all FieldSyncPolicy rows in 1 query for O(1) per-field lock checks."""
+    course_locks = {}
+    uni_locks = {}
+    global_locks = {}
+    for fp in FieldSyncPolicy.objects.all():
+        if fp.course_id:
+            course_locks[(fp.course_id, fp.field_name)] = fp.policy
+        elif fp.university_id:
+            uni_locks[(fp.university_id, fp.field_name)] = fp.policy
+        else:
+            global_locks[fp.field_name] = fp.policy
+
+    def is_locked(course_obj, field_name):
+        pol = course_locks.get((course_obj.pk, field_name))
+        if pol:
+            return pol == POLICY_LOCKED
+        if course_obj.sync_update_policy:
+            return course_obj.sync_update_policy == POLICY_LOCKED
+        pol = uni_locks.get((course_obj.university_id, field_name))
+        if pol:
+            return pol == POLICY_LOCKED
+        uni = course_obj.university
+        if uni.sync_update_policy:
+            return uni.sync_update_policy == POLICY_LOCKED
+        if getattr(uni, 'country_id', None) and getattr(uni.country, 'sync_update_policy', ''):
+            return uni.country.sync_update_policy == POLICY_LOCKED
+        pol = global_locks.get(field_name)
+        if pol:
+            return pol == POLICY_LOCKED
+        return sync_settings.default_update_policy == POLICY_LOCKED
+
+    return is_locked
+
+
 class Command(BaseCommand):
     help = (
-        'Safely bulk-upsert verified catalog tables from local db.sqlite3 into the configured '
-        'default PostgreSQL database without modifying student profiles or auth users.'
+        'Safely bulk-upsert verified catalog tables from local SQLite into the configured '
+        'PostgreSQL database without modifying student profiles, auth users, or locked fields.'
     )
 
     def add_arguments(self, parser):
@@ -92,29 +134,52 @@ class Command(BaseCommand):
         def fetch_rows(table):
             return [dict(r) for r in src.execute(f'SELECT * FROM {table}').fetchall()]
 
-        self.stdout.write(f'Bulk-syncing catalog {sqlite_path} -> PostgreSQL ({connection.settings_dict.get("NAME")})...')
+        self.stdout.write(
+            f'Bulk-syncing catalog {sqlite_path} -> {connection.vendor} ({connection.settings_dict.get("NAME")})...'
+        )
 
         with transaction.atomic():
+            # 0. Remove obsolete 0003 demo placeholders ONLY when not present in SQLite source
+            src_uni_rows = fetch_rows('core_university')
+            src_uni_slugs = {r['slug'] for r in src_uni_rows}
+            Course.objects.filter(
+                is_demo=True, is_verified=False, eligibility_results__isnull=True
+            ).exclude(university__slug__in=src_uni_slugs).delete()
+            University.objects.filter(
+                is_demo=True, courses__isnull=True
+            ).exclude(slug__in=src_uni_slugs).delete()
+
             # 1. Countries
             country_id_map = {}
+            existing_countries = {c.slug: c for c in Country.objects.all()}
             for r in fetch_rows('core_country'):
-                obj, _ = Country.objects.update_or_create(
-                    slug=r['slug'],
-                    defaults={
-                        'name': r['name'],
-                        'display_name': r['display_name'],
-                        'flag_emoji': r['flag_emoji'],
-                        'display_order': r['display_order'],
-                        'is_active': bool(r['is_active']),
-                    },
-                )
+                defaults = {
+                    'name': r['name'],
+                    'display_name': r['display_name'],
+                    'flag_emoji': r['flag_emoji'],
+                    'display_order': r['display_order'],
+                    'sync_update_policy': r.get('sync_update_policy', ''),
+                    'is_active': bool(r['is_active']),
+                }
+                obj = existing_countries.get(r['slug'])
+                if obj is None:
+                    obj = Country.objects.create(slug=r['slug'], **defaults)
+                else:
+                    changed = False
+                    for k, v in defaults.items():
+                        if getattr(obj, k) != v:
+                            setattr(obj, k, v)
+                            changed = True
+                    if changed:
+                        obj.save()
                 country_id_map[r['id']] = obj
 
-            # 2. SubjectTaxonomy
-            from core.services.subject_taxonomy import ensure_subject_taxonomy
-            ensure_subject_taxonomy()
+            # 2. SubjectTaxonomy (only initialize if empty)
+            if SubjectTaxonomy.objects.count() < 50:
+                from core.services.subject_taxonomy import ensure_subject_taxonomy
+                ensure_subject_taxonomy()
 
-            # 3. Universities (bulk_create / bulk_update)
+            # 3. Universities (diff-checked bulk_create / bulk_update)
             uni_fields = [
                 f for f in University._meta.fields
                 if f.name not in ('id', 'country', 'created_at', 'updated_at')
@@ -122,7 +187,7 @@ class Command(BaseCommand):
             existing_unis = {u.slug: u for u in University.objects.all()}
             uni_id_map = {}
             u_create, u_create_src, u_update = [], [], []
-            for r in fetch_rows('core_university'):
+            for r in src_uni_rows:
                 c_obj = country_id_map.get(r['country_id'])
                 if not c_obj:
                     continue
@@ -135,19 +200,24 @@ class Command(BaseCommand):
                     u_create.append(University(**vals))
                     u_create_src.append(r['id'])
                 else:
+                    changed = ex.country_id != c_obj.pk
                     for k, v in vals.items():
-                        setattr(ex, k, v)
-                    u_update.append(ex)
+                        if k != 'country' and getattr(ex, k) != v:
+                            setattr(ex, k, v)
+                            changed = True
+                    if changed:
+                        ex.country = c_obj
+                        u_update.append(ex)
                     uni_id_map[r['id']] = ex
             if u_create:
-                created_u = University.objects.bulk_create(u_create, batch_size=250)
+                created_u = University.objects.bulk_create(u_create, batch_size=500)
                 for sid, obj in zip(u_create_src, created_u):
                     uni_id_map[sid] = obj
             if u_update:
                 University.objects.bulk_update(
                     u_update,
                     ['country'] + [f.name for f in uni_fields],
-                    batch_size=250,
+                    batch_size=500,
                 )
             self.stdout.write(f'  Synced {len(uni_id_map)} universities ({len(u_create)} created, {len(u_update)} updated).')
 
@@ -178,7 +248,7 @@ class Command(BaseCommand):
                         )
                     )
             if al_create:
-                UniversityAlias.objects.bulk_create(al_create, batch_size=250)
+                UniversityAlias.objects.bulk_create(al_create, batch_size=500)
 
             existing_campuses = {(c.university_id, c.name) for c in Campus.objects.all()}
             camp_create = []
@@ -200,7 +270,7 @@ class Command(BaseCommand):
                         )
                     )
             if camp_create:
-                Campus.objects.bulk_create(camp_create, batch_size=250)
+                Campus.objects.bulk_create(camp_create, batch_size=500)
 
             existing_ranks = {(rk.university_id, rk.ranking_provider, rk.ranking_edition): rk for rk in UniversityRanking.objects.all()}
             rk_create = []
@@ -223,9 +293,12 @@ class Command(BaseCommand):
                         )
                     )
             if rk_create:
-                UniversityRanking.objects.bulk_create(rk_create, batch_size=250)
+                UniversityRanking.objects.bulk_create(rk_create, batch_size=500)
 
-            # 6. Courses (bulk)
+            # 6. Preload field locks in O(1) and sync Courses cleanly
+            sync_cfg = SyncSettings.get_solo()
+            is_field_locked = _build_fast_lock_lookup(sync_cfg)
+
             course_fields = [
                 f for f in Course._meta.fields
                 if f.name not in ('id', 'university', 'faculty', 'requirement_template', 'canonical_course', 'created_at', 'updated_at')
@@ -233,7 +306,7 @@ class Command(BaseCommand):
             by_code = {}
             by_name_nocode = {}
             by_name_any = {}
-            for c_existing in Course.objects.all():
+            for c_existing in Course.objects.select_related('university__country').all():
                 code_l = (c_existing.program_code or '').strip().lower()
                 name_l = (c_existing.name or '').strip().lower()
                 if code_l:
@@ -242,16 +315,17 @@ class Command(BaseCommand):
                     by_name_nocode[(c_existing.university_id, c_existing.degree_level, name_l)] = c_existing
                 by_name_any.setdefault((c_existing.university_id, c_existing.degree_level, name_l), c_existing)
 
+            src_course_rows = fetch_rows('core_course')
             course_id_map = {}
             seen_pg_ids = set()
             seen_create_nocode = set(by_name_nocode.keys())
             seen_create_code = set(by_code.keys())
             to_create, create_src_ids, to_update = [], [], []
-            for r in fetch_rows('core_course'):
+            for r in src_course_rows:
                 u_obj = uni_id_map.get(r['university_id'])
                 if not u_obj:
                     continue
-                vals = {'university': u_obj}
+                vals = {}
                 for f in course_fields:
                     if f.name in r:
                         vals[f.name] = _coerce_row_value(f, r[f.name])
@@ -263,14 +337,14 @@ class Command(BaseCommand):
                     cand = by_code.get((u_obj.pk, r['degree_level'], code_l))
                     if cand and cand.pk not in seen_pg_ids:
                         match = cand
+                    else:
+                        fallback_cand = by_name_nocode.get((u_obj.pk, r['degree_level'], name_l))
+                        if fallback_cand and fallback_cand.pk not in seen_pg_ids:
+                            match = fallback_cand
                 else:
                     cand = by_name_nocode.get((u_obj.pk, r['degree_level'], name_l))
                     if cand and cand.pk not in seen_pg_ids:
                         match = cand
-                if match is None:
-                    fallback_cand = by_name_any.get((u_obj.pk, r['degree_level'], name_l))
-                    if fallback_cand and fallback_cand.pk not in seen_pg_ids:
-                        match = fallback_cand
 
                 if match is None:
                     if code_l:
@@ -283,29 +357,31 @@ class Command(BaseCommand):
                         if nk in seen_create_nocode:
                             continue
                         seen_create_nocode.add(nk)
-                    to_create.append(Course(**vals))
+                    to_create.append(Course(university=u_obj, **vals))
                     create_src_ids.append(r['id'])
                 else:
                     seen_pg_ids.add(match.pk)
-                    sync_cfg = SyncSettings.get_solo()
+                    changed = False
                     for col, v in vals.items():
-                        if col != 'university':
-                            if resolve_field_policy(match, col, sync_settings=sync_cfg)[0] == POLICY_LOCKED:
+                        if getattr(match, col) != v:
+                            if is_field_locked(match, col):
                                 continue
                             setattr(match, col, v)
-                    to_update.append(match)
+                            changed = True
+                    if changed:
+                        to_update.append(match)
                     course_id_map[r['id']] = match
 
             if to_create:
-                created_objs = Course.objects.bulk_create(to_create, batch_size=250)
+                created_objs = Course.objects.bulk_create(to_create, batch_size=500)
                 for src_cid, obj in zip(create_src_ids, created_objs):
                     course_id_map[src_cid] = obj
             if to_update:
-                Course.objects.bulk_update(to_update, [f.name for f in course_fields], batch_size=250)
+                Course.objects.bulk_update(to_update, [f.name for f in course_fields], batch_size=500)
 
             # Second pass: preserve deduplication canonical_course links cleanly across PG IDs
             canon_updates = []
-            for r in fetch_rows('core_course'):
+            for r in src_course_rows:
                 src_canon_id = r.get('canonical_course_id')
                 if not src_canon_id:
                     continue
@@ -315,7 +391,7 @@ class Command(BaseCommand):
                     c_obj.canonical_course = canon_obj
                     canon_updates.append(c_obj)
             if canon_updates:
-                Course.objects.bulk_update(canon_updates, ['canonical_course'], batch_size=250)
+                Course.objects.bulk_update(canon_updates, ['canonical_course'], batch_size=500)
 
             self.stdout.write(f'  Synced courses: {len(to_create)} created, {len(to_update)} updated ({len(canon_updates)} canonical links).')
 
@@ -347,11 +423,20 @@ class Command(BaseCommand):
                         )
                     )
             if sc_create:
-                Scholarship.objects.bulk_create(sc_create, batch_size=250)
+                Scholarship.objects.bulk_create(sc_create, batch_size=500)
 
-            # 8. AcademicRequirement & FieldProvenance (bulk)
+            # 8. AcademicRequirement & FieldProvenance (diff-checked bulk)
             acad_existing = {(a.course_id, a.applicant_country): a for a in AcademicRequirement.objects.all()}
             acad_create, acad_update = [], []
+            acad_cols = [
+                'qualification_level', 'required_qualification', 'required_degree_subject',
+                'accepted_subjects', 'accepted_disciplines', 'related_disciplines',
+                'required_modules', 'minimum_gpa', 'maximum_gpa_scale',
+                'prerequisite_requirements', 'work_experience_requirement', 'portfolio_requirement',
+                'any_discipline', 'conversion_course', 'case_by_case',
+                'additional_requirements', 'official_source_url', 'supporting_text',
+                'rule_confidence', 'verification_status',
+            ]
             for r in fetch_rows('core_academicrequirement'):
                 c_obj = course_id_map.get(r['course_id'])
                 if not c_obj:
@@ -366,8 +451,8 @@ class Command(BaseCommand):
                     'accepted_disciplines': acc_disc,
                     'related_disciplines': rel_disc,
                     'required_modules': r.get('required_modules', ''),
-                    'minimum_gpa': r.get('minimum_gpa'),
-                    'maximum_gpa_scale': r.get('maximum_gpa_scale'),
+                    'minimum_gpa': _coerce_row_value(AcademicRequirement._meta.get_field('minimum_gpa'), r.get('minimum_gpa')),
+                    'maximum_gpa_scale': _coerce_row_value(AcademicRequirement._meta.get_field('maximum_gpa_scale'), r.get('maximum_gpa_scale')),
                     'prerequisite_requirements': r.get('prerequisite_requirements', ''),
                     'work_experience_requirement': r.get('work_experience_requirement', ''),
                     'portfolio_requirement': r.get('portfolio_requirement', ''),
@@ -384,25 +469,17 @@ class Command(BaseCommand):
                 if existing is None:
                     acad_create.append(AcademicRequirement(course=c_obj, applicant_country=r['applicant_country'], **fields))
                 else:
+                    changed = False
                     for k, v in fields.items():
-                        setattr(existing, k, v)
-                    acad_update.append(existing)
+                        if getattr(existing, k) != v:
+                            setattr(existing, k, v)
+                            changed = True
+                    if changed:
+                        acad_update.append(existing)
             if acad_create:
-                AcademicRequirement.objects.bulk_create(acad_create, batch_size=250)
+                AcademicRequirement.objects.bulk_create(acad_create, batch_size=500)
             if acad_update:
-                AcademicRequirement.objects.bulk_update(
-                    acad_update,
-                    [
-                        'qualification_level', 'required_qualification', 'required_degree_subject',
-                        'accepted_subjects', 'accepted_disciplines', 'related_disciplines',
-                        'required_modules', 'minimum_gpa', 'maximum_gpa_scale',
-                        'prerequisite_requirements', 'work_experience_requirement', 'portfolio_requirement',
-                        'any_discipline', 'conversion_course', 'case_by_case',
-                        'additional_requirements', 'official_source_url', 'supporting_text',
-                        'rule_confidence', 'verification_status',
-                    ],
-                    batch_size=250,
-                )
+                AcademicRequirement.objects.bulk_update(acad_update, acad_cols, batch_size=500)
 
             prov_existing = {(p.course_id, p.field_name) for p in FieldProvenance.objects.all()}
             prov_create = []
@@ -426,18 +503,20 @@ class Command(BaseCommand):
                         )
                     )
             if prov_create:
-                FieldProvenance.objects.bulk_create(prov_create, batch_size=250)
+                FieldProvenance.objects.bulk_create(prov_create, batch_size=500)
 
-            # 9. UniversityAdmissionPolicy (Phase 5/6) — respect is_locked on existing policies
+            # 9. UniversityAdmissionPolicy (batched, respect is_locked on existing policies)
             pol_fields = [
                 f for f in UniversityAdmissionPolicy._meta.fields
                 if f.name not in ('id', 'university', 'faculty', 'campus', 'created_at', 'updated_at')
             ]
+            pol_field_names = [f.name for f in pol_fields]
             pol_existing = {
                 (p.university_id, p.policy_scope, p.policy_type, p.degree_level, p.applicant_country, p.faculty_name, p.department_name): p
                 for p in UniversityAdmissionPolicy.objects.all()
             }
-            pol_created, pol_updated, pol_locked_skipped = 0, 0, 0
+            pol_create, pol_update = [], []
+            pol_locked_skipped = 0
             for r in fetch_rows('core_universityadmissionpolicy'):
                 u_obj = uni_id_map.get(r['university_id'])
                 if not u_obj:
@@ -457,15 +536,23 @@ class Command(BaseCommand):
                     continue
                 defaults = {f.name: _coerce_row_value(f, r[f.name]) for f in pol_fields if f.name in r}
                 if ex_pol is None:
-                    UniversityAdmissionPolicy.objects.create(university=u_obj, **defaults)
-                    pol_created += 1
+                    obj = UniversityAdmissionPolicy(university=u_obj, **defaults)
+                    pol_existing[key] = obj
+                    pol_create.append(obj)
                 else:
+                    changed = False
                     for k, v in defaults.items():
-                        setattr(ex_pol, k, v)
-                    ex_pol.save()
-                    pol_updated += 1
+                        if getattr(ex_pol, k) != v:
+                            setattr(ex_pol, k, v)
+                            changed = True
+                    if changed:
+                        pol_update.append(ex_pol)
+            if pol_create:
+                UniversityAdmissionPolicy.objects.bulk_create(pol_create, batch_size=500)
+            if pol_update:
+                UniversityAdmissionPolicy.objects.bulk_update(pol_update, pol_field_names, batch_size=500)
 
-            # 10. Verified University/Course EnglishRequirement & MoiPolicy (without overwriting manual locks)
+            # 10. Verified EnglishRequirement, MoiPolicy, TuitionFee & CourseIntake
             eng_existing = {
                 (e.university_id, e.course_id, e.test_type, e.applicant_country)
                 for e in EnglishRequirement.objects.all()
@@ -499,7 +586,149 @@ class Command(BaseCommand):
                         )
                     )
             if eng_create:
-                EnglishRequirement.objects.bulk_create(eng_create, batch_size=250)
+                EnglishRequirement.objects.bulk_create(eng_create, batch_size=500)
+
+            moi_existing = {
+                (m.university_id, m.course_id, m.applicant_country)
+                for m in MoiPolicy.objects.all()
+            }
+            moi_create = []
+            for r in fetch_rows('core_moipolicy'):
+                u_obj = uni_id_map.get(r['university_id'])
+                if not u_obj:
+                    continue
+                c_obj = course_id_map.get(r.get('course_id')) if r.get('course_id') else None
+                cid = c_obj.pk if c_obj else None
+                key = (u_obj.pk, cid, r.get('applicant_country', 'Bangladesh'))
+                if key not in moi_existing:
+                    moi_existing.add(key)
+                    moi_create.append(
+                        MoiPolicy(
+                            university=u_obj,
+                            course=c_obj,
+                            accepted=bool(r['accepted']) if r.get('accepted') is not None else None,
+                            moi_status=r.get('moi_status', MoiPolicy.STATE_NOT_PUBLISHED),
+                            applicant_country=r.get('applicant_country', 'Bangladesh'),
+                            eligible_previous_institution=r.get('eligible_previous_institution', ''),
+                            eligible_qualification=r.get('eligible_qualification', ''),
+                            conditions=r.get('conditions', ''),
+                            validity_period=r.get('validity_period', ''),
+                            required_documents=r.get('required_documents', ''),
+                            alternative_english_requirements=r.get('alternative_english_requirements', ''),
+                            policy_scope=r.get('policy_scope', 'course'),
+                            academic_year=r.get('academic_year', ''),
+                            official_source_url=r.get('official_source_url', ''),
+                            supporting_text=r.get('supporting_text', ''),
+                            verification_status=r.get('verification_status', 'VERIFIED'),
+                        )
+                    )
+            if moi_create:
+                MoiPolicy.objects.bulk_create(moi_create, batch_size=500)
+
+            tf_existing = {
+                (tf.course_id, tf.applicant_category, tf.currency, tf.fee_type, tf.academic_year)
+                for tf in TuitionFee.objects.all()
+            }
+            tf_create = []
+            for r in fetch_rows('core_tuitionfee'):
+                c_obj = course_id_map.get(r['course_id'])
+                if not c_obj:
+                    continue
+                key = (
+                    c_obj.pk,
+                    r.get('applicant_category', 'International'),
+                    r.get('currency', ''),
+                    r.get('fee_type', 'annual'),
+                    r.get('academic_year', ''),
+                )
+                if key not in tf_existing:
+                    tf_existing.add(key)
+                    tf_create.append(
+                        TuitionFee(
+                            course=c_obj,
+                            applicant_category=r.get('applicant_category', 'International'),
+                            currency=r.get('currency', ''),
+                            annual_fee=r.get('annual_fee'),
+                            total_program_fee=r.get('total_program_fee'),
+                            fee_type=r.get('fee_type', 'annual'),
+                            additional_fees=r.get('additional_fees', ''),
+                            fee_unit=r.get('fee_unit', 'per year'),
+                            academic_year=r.get('academic_year', ''),
+                            effective_date=_coerce_row_value(TuitionFee._meta.get_field('effective_date'), r.get('effective_date')),
+                            official_source_url=r.get('official_source_url', ''),
+                            supporting_text=r.get('supporting_text', ''),
+                            verification_status=r.get('verification_status', 'VERIFIED'),
+                        )
+                    )
+            if tf_create:
+                TuitionFee.objects.bulk_create(tf_create, batch_size=500)
+
+            ci_existing = {(ci.course_id, ci.intake_name) for ci in CourseIntake.objects.all()}
+            ci_create = []
+            for r in fetch_rows('core_courseintake'):
+                c_obj = course_id_map.get(r['course_id'])
+                if not c_obj:
+                    continue
+                key = (c_obj.pk, r['intake_name'])
+                if key not in ci_existing:
+                    ci_existing.add(key)
+                    ci_create.append(
+                        CourseIntake(
+                            course=c_obj,
+                            intake_name=r['intake_name'],
+                            intake_month=r.get('intake_month', ''),
+                            intake_year=r.get('intake_year'),
+                            application_open_date=r.get('application_open_date', ''),
+                            application_deadline=r.get('application_deadline', ''),
+                            international_deadline=r.get('international_deadline', ''),
+                            duration_value=r.get('duration_value', ''),
+                            duration_unit=r.get('duration_unit', ''),
+                            study_mode=r.get('study_mode', ''),
+                            is_expired=bool(r.get('is_expired')),
+                            official_source_url=r.get('official_source_url', ''),
+                            verification_status=r.get('verification_status', 'VERIFIED'),
+                        )
+                    )
+            if ci_create:
+                CourseIntake.objects.bulk_create(ci_create, batch_size=500)
+
+            # 11. Field-level sync locks (FieldSyncPolicy & SyncSettings without auth users or daily sync activation)
+            lock_existing = {
+                (fl.university_id, fl.course_id, fl.field_name): fl
+                for fl in FieldSyncPolicy.objects.all()
+            }
+            lock_created = 0
+            for r in fetch_rows('core_fieldsyncpolicy'):
+                u_obj = uni_id_map.get(r.get('university_id')) if r.get('university_id') else None
+                c_obj = course_id_map.get(r.get('course_id')) if r.get('course_id') else None
+                if r.get('course_id') and not c_obj:
+                    continue
+                if r.get('university_id') and not u_obj:
+                    continue
+                uid = u_obj.pk if u_obj else None
+                cid = c_obj.pk if c_obj else None
+                key = (uid, cid, r['field_name'])
+                if key not in lock_existing:
+                    FieldSyncPolicy.objects.create(
+                        university=u_obj,
+                        course=c_obj,
+                        field_name=r['field_name'],
+                        policy=r['policy'],
+                        notes=r.get('notes', ''),
+                    )
+                    lock_created += 1
+
+            src_sync_rows = fetch_rows('core_syncsettings')
+            if src_sync_rows:
+                s_row = src_sync_rows[0]
+                cfg = sync_cfg
+                cfg.default_update_policy = s_row.get('default_update_policy', cfg.default_update_policy)
+                cfg.daily_sync_enabled = False
+                cfg.daily_sync_hour = s_row.get('daily_sync_hour', cfg.daily_sync_hour)
+                cfg.sync_interval_hours = s_row.get('sync_interval_hours', cfg.sync_interval_hours)
+                cfg.default_max_pages_per_run = s_row.get('default_max_pages_per_run', cfg.default_max_pages_per_run)
+                cfg.request_delay_ms = s_row.get('request_delay_ms', cfg.request_delay_ms)
+                cfg.save()
 
             if options['dry_run']:
                 transaction.set_rollback(True)
@@ -508,9 +737,11 @@ class Command(BaseCommand):
                 self.style.SUCCESS(
                     f'Catalog sync {"(DRY-RUN ROLLED BACK) " if options["dry_run"] else ""}complete: '
                     f'{len(uni_id_map)} unis, {len(course_id_map)} courses, '
-                    f'{len(acad_create) + len(acad_update)} academic rules, '
-                    f'{pol_created} created / {pol_updated} updated / {pol_locked_skipped} locked admission policies, '
-                    f'{len(eng_create)} new english reqs, {len(prov_create)} new provenance rows.'
+                    f'{len(acad_create)} created / {len(acad_update)} updated academic rules, '
+                    f'{len(pol_create)} created / {len(pol_update)} updated / {pol_locked_skipped} locked admission policies, '
+                    f'{len(eng_create)} new english reqs, {len(moi_create)} new MOI policies, '
+                    f'{len(tf_create)} new tuition rows, {len(ci_create)} new intakes, '
+                    f'{lock_created} new field locks, {len(prov_create)} new provenance rows.'
                 )
             )
         src.close()

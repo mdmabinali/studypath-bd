@@ -97,18 +97,50 @@ WSGI_APPLICATION = 'studypath_project.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
-DATABASE_URL = os.environ.get('DATABASE_URL') or os.environ.get('POSTGRES_URL')
+
+def _load_staging_env_url():
+    """Read STAGING_DATABASE_URL from .env.staging.local only when local staging rehearsal is active."""
+    val = os.environ.get('STAGING_DATABASE_URL', '').strip()
+    if val:
+        return val
+    env_file = BASE_DIR / '.env.staging.local'
+    if env_file.exists():
+        for raw_line in env_file.read_text(encoding='utf-8-sig').splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith('#'):
+                continue
+            if line.startswith('STAGING_DATABASE_URL='):
+                candidate = line.split('=', 1)[1].strip()
+                if candidate.lower().startswith('psql '):
+                    candidate = candidate[5:].strip()
+                candidate = candidate.strip('"').strip("'")
+                if candidate and 'USER:PASSWORD@HOST' not in candidate:
+                    return candidate
+    return ''
+
+
+USE_STAGING_DB = (not IS_VERCEL) and (os.environ.get('STUDYPATH_USE_STAGING_DB') == '1')
+STAGING_DATABASE_URL = _load_staging_env_url() if USE_STAGING_DB else ''
+PRODUCTION_DATABASE_URL = os.environ.get('DATABASE_URL') or os.environ.get('POSTGRES_URL')
+DATABASE_URL = STAGING_DATABASE_URL if USE_STAGING_DB else PRODUCTION_DATABASE_URL
+if USE_STAGING_DB and not STAGING_DATABASE_URL:
+    raise RuntimeError(
+        'STUDYPATH_USE_STAGING_DB=1 is set, but STAGING_DATABASE_URL is empty or placeholder in .env.staging.local.'
+    )
+
 CUSTOM_SQLITE_PATH = os.environ.get('DJANGO_SQLITE_PATH', '').strip()
 if DATABASE_URL:
-    DATABASES = {
-        'default': dj_database_url.parse(
-            DATABASE_URL,
-            conn_max_age=60,
-            conn_health_checks=True,
-            ssl_require=True,
-        )
-    }
-    STUDYPATH_ENV_LABEL = 'production-postgres'
+    db_cfg = dj_database_url.parse(
+        DATABASE_URL,
+        conn_max_age=60,
+        conn_health_checks=True,
+        ssl_require=True,
+    )
+    staging_db_name = os.environ.get('STUDYPATH_STAGING_DB_NAME', '').strip()
+    if USE_STAGING_DB and staging_db_name:
+        db_cfg['NAME'] = staging_db_name
+    DATABASES = {'default': db_cfg}
+    STUDYPATH_ENV_LABEL = 'staging-postgres' if USE_STAGING_DB else 'production-postgres'
 else:
     sqlite_target = (
         Path('/tmp/studypath_db.sqlite3')

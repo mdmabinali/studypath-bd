@@ -3546,7 +3546,7 @@ def approve_field_changes(changes_queryset, reviewer):
     now = timezone.now()
 
     with transaction.atomic():
-        for change in changes_queryset.select_for_update().select_related('course', 'university'):
+        for change in changes_queryset.select_for_update(of=('self',)).select_related('course', 'university'):
             if change.status != CourseFieldChange.STATUS_PENDING:
                 continue
 
@@ -3601,7 +3601,7 @@ def rollback_change_history(history_queryset, actor):
     now = timezone.now()
 
     with transaction.atomic():
-        for entry in history_queryset.select_for_update().select_related('course', 'university'):
+        for entry in history_queryset.select_for_update(of=('self',)).select_related('course', 'university'):
             if entry.is_rolled_back or entry.change_source == CourseChangeHistory.SOURCE_ROLLBACK:
                 continue
 
@@ -3644,11 +3644,15 @@ def approve_sync_drafts(drafts_queryset, reviewer):
     now = timezone.now()
 
     with transaction.atomic():
-        for draft in drafts_queryset.select_for_update().select_related('target_course', 'university'):
+        for draft in drafts_queryset.select_for_update(of=('self',)).select_related('target_course', 'university'):
             if draft.status != CourseSyncDraft.STATUS_PENDING:
                 continue
 
-            course = draft.target_course
+            course = (
+                Course.objects.select_for_update().get(pk=draft.target_course_id)
+                if draft.target_course_id
+                else None
+            )
             if course is None:
                 course = Course(
                     university=draft.university,
