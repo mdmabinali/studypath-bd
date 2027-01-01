@@ -1,3 +1,4 @@
+from decimal import Decimal
 from functools import lru_cache
 import hashlib
 import json
@@ -502,6 +503,11 @@ def _serialize_university_dict(u, relevant_courses, scholarships, campuses, uni_
     return data
 
 
+def _show_university(courses, recommendation):
+    """Use the same post-filter courses as the detail list, including partial records."""
+    return bool(courses if recommendation is None else recommendation['retained_courses'])
+
+
 def _build_catalog_payload(student_profile=None, persist_eligibility=False, only_with_courses=False):
     """
     Fetch active Countries, Universities, Courses, and Scholarships from DB (no student PII).
@@ -602,7 +608,7 @@ def _build_catalog_payload(student_profile=None, persist_eligibility=False, only
             if uni_rec is not None
             else deduplicate_courses_in_memory(relevant_courses)
         )
-        if student_profile is not None and only_with_courses and not retained_courses:
+        if (student_profile is not None or only_with_courses) and not _show_university(retained_courses, uni_rec):
             continue
         course_evals = uni_rec['course_evaluations'] if uni_rec else {}
 
@@ -701,7 +707,7 @@ def universities_api(request, country_slug=None):
         str(page_num),
         str(page_size),
     ])
-    uni_list_cache_key = f'studypath_unis_{hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]}'
+    uni_list_cache_key = f'studypath_unis_visible_{hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]}'
     cached_payload = cache.get(uni_list_cache_key)
     if cached_payload is not None:
         return _json_personalized_response(cached_payload)
@@ -845,7 +851,7 @@ def universities_api(request, country_slug=None):
             if uni_rec is not None
             else relevant_courses
         )
-        if not retained_courses:
+        if not _show_university(retained_courses, uni_rec):
             continue
 
         if match_status_filter and match_status_filter != 'all' and uni_rec:
@@ -988,7 +994,7 @@ def recommendations_summary_api(request):
     target_degree = student_profile.study_level if student_profile is not None else Course.DEGREE_BACHELORS
     catalog_ver = _get_catalog_cache_version()
     summary_cache_key = (
-        f'studypath_rec_summary_v{catalog_ver}_{_profile_cache_token(student_profile)}_{target_degree}'
+        f'studypath_rec_summary_visible_v{catalog_ver}_{_profile_cache_token(student_profile)}_{target_degree}'
     )
     cached_summary = cache.get(summary_cache_key)
     if cached_summary is not None:
@@ -1111,7 +1117,7 @@ def recommendations_summary_api(request):
         else:
             uni_rec = None
             retained = courses
-        if not retained:
+        if not _show_university(retained, uni_rec):
             continue
         bucket['universities_count'] += 1
         bucket['total_courses'] += len(retained)

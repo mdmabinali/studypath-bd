@@ -640,7 +640,15 @@ function locationLabel(...parts) {
   }).join(', ');
 }
 
+function hasMatchingCourse(u) {
+  // The API count is post-filter and covers all pages, including partial programs.
+  if (u.relevant_courses_count != null) return Number(u.relevant_courses_count) > 0;
+  if (u.recommendation?.total_courses_count != null) return Number(u.recommendation.total_courses_count) > 0;
+  return filteredCourses(u).some(c => c.eligibility?.result_group !== 'excluded');
+}
+
 function renderUniversityCardsList(list, countryLabel) {
+  list = list.filter(hasMatchingCourse);
   get('uniList').innerHTML = list.length ? list.map(u => {
     const rankDisplay = u.qs_rank_display || (u.qs_ranking ? '#' + u.qs_ranking : '');
     let rankTag = '';
@@ -652,18 +660,11 @@ function renderUniversityCardsList(list, countryLabel) {
     const rec = u.recommendation;
     const verifiedCnt = rec ? Number(rec.verified_matches_count || 0) : 0;
     const potentialCnt = rec ? Number(rec.potential_matches_count || 0) : 0;
-    const incompleteCnt = rec ? Number((rec.profile_incomplete_count || 0) + (rec.insufficient_info_count || 0)) : 0;
-    const totalAvail = rec ? Number(rec.total_available_count || rec.total_courses_count || 0) : (Number(u.relevant_courses_count) || filteredCourses(u).length);
+    const totalAvail = Number(u.relevant_courses_count ?? rec?.total_courses_count ?? filteredCourses(u).length);
     const countTags = [];
     if (verifiedCnt > 0) countTags.push(`<span class="elig-badge elig-eligible">${verifiedCnt} Verified Match</span>`);
     if (potentialCnt > 0) countTags.push(`<span class="elig-badge elig-potentially_eligible">${potentialCnt} Potential Match</span>`);
-    if (verifiedCnt === 0 && potentialCnt === 0 && incompleteCnt > 0) {
-      countTags.push(`<span class="tag">${incompleteCnt} Info Pending</span>`);
-    }
     countTags.push(`<span class="tag">${totalAvail} ${levelText()} Courses</span>`);
-    const statusBadge = rec && (verifiedCnt > 0 || potentialCnt > 0)
-      ? ''
-      : (rec ? `<span class="${badgeClass(rec.overall_status)}">${escapeHtml(rec.status_label)}</span>` : '');
     const locationText = locationLabel(u.city || u.location, u.state_province);
 
     return `
@@ -676,7 +677,6 @@ function renderUniversityCardsList(list, countryLabel) {
           </div>
         </div>
         <div class="unitags">
-          ${statusBadge}
           ${countTags.join('')}
           ${rankTag}
           <span class="tag tag-action">View courses ↗</span>
@@ -803,12 +803,27 @@ async function renderUniversities() {
       || (u.aliases || []).some(a => String(a).toLowerCase().includes(q));
     return textMatch && filteredCourses(u).length > 0;
   });
+  if (!fallbackList.some(hasMatchingCourse)) {
+    const list = get('uniList');
+    list.innerHTML = '<div class="empty">Could not load universities. <button type="button" class="pagination-btn">Try again</button></div>';
+    list.querySelector('button').addEventListener('click', renderUniversities);
+    return;
+  }
   renderUniversityCardsList(fallbackList, countryLabel);
   renderUniPagination(null);
 }
 
+function publishedValue(value) {
+  const text = String(value ?? '').trim();
+  return !!text && !/^(?:unknown|unavailable|n\/a|[-—]|not (?:yet )?(?:published|listed|available|provided|specified|verified)(?: on (?:the )?official portal)?|more info(?:rmation)? required|requirements? need(?:s)? verification|fee not published|pending verification)\.?$/i.test(text);
+}
+
+function showAssessment(item, label) {
+  return item && item.status_color !== 'grey' && publishedValue(label);
+}
+
 function infoBoxHtml(label, valueHtml, fullWidth = false) {
-  if (!valueHtml) return '';
+  if (!publishedValue(valueHtml)) return '';
   return `<div class="infobox"${fullWidth ? ' style="grid-column:1/-1"' : ''}><small>${escapeHtml(label)}</small><strong>${valueHtml}</strong></div>`;
 }
 
@@ -894,7 +909,7 @@ function renderUniversity() {
 function renderCourseCardsHtml(courses) {
   const renderCourseCard = c => {
     const ev = c.eligibility;
-    const statusHtml = ev
+    const statusHtml = ev && publishedValue(ev.status_label) && ev.result_group !== 'verification'
       ? `<span class="${badgeClass(ev.overall_status)}">${escapeHtml(ev.status_label)}</span>`
       : '';
     const isNeutralSubj = ev && (
@@ -902,28 +917,28 @@ function renderCourseCardsHtml(courses) {
       || ev.subject_status === 'needs_verification'
       || ev.result_group === 'verification'
     );
-    const subjLabel = ev && ev.subject_category_label && ev.subject_category_label !== ev.status_label && ev.subject_status !== 'unmet'
+    const subjLabel = ev && !isNeutralSubj && publishedValue(ev.subject_category_label) && ev.subject_category_label !== ev.status_label && ev.subject_status !== 'unmet'
       ? `<span class="subject-match-pill ${isNeutralSubj ? 'is-neutral' : ''}">${escapeHtml(ev.subject_category_label)}</span>`
       : '';
 
-    const feeDisplay = c.tuition_fee
+    const feeDisplay = publishedValue(c.tuition_fee)
       ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.tuition_fee)}${c.tuition_fee_period ? ' / ' + escapeHtml(c.tuition_fee_period) : ''}`
-      : (c.semester_tuition_fee
+      : (publishedValue(c.semester_tuition_fee)
           ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.semester_tuition_fee)} / sem`
-          : (c.total_program_fee ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.total_program_fee)} total` : ''));
+          : (publishedValue(c.total_program_fee) ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.total_program_fee)} total` : ''));
     const engDisplay = [
       c.min_ielts_overall ? `IELTS ${escapeHtml(c.min_ielts_overall)}` : '',
       c.min_pte_overall ? `PTE ${escapeHtml(c.min_pte_overall)}` : '',
     ].filter(Boolean).join(' · ');
-    const campusDisplay = c.campus || (currentUni && currentUni.location) || '';
+    const campusDisplay = c.campus;
     const metaChips = [
-      feeDisplay ? `<span class="course-meta-item"><strong>Fee:</strong> ${feeDisplay}</span>` : `<span class="course-meta-item is-missing">Fee not listed</span>`,
-      engDisplay ? `<span class="course-meta-item"><strong>English:</strong> ${engDisplay}</span>` : `<span class="course-meta-item is-missing">English req not listed</span>`,
-      c.duration ? `<span class="course-meta-item"><strong>Duration:</strong> ${escapeHtml(c.duration)}</span>` : '',
-      c.intake ? `<span class="course-meta-item"><strong>Intake:</strong> ${escapeHtml(c.intake)}</span>` : '',
-      campusDisplay ? `<span class="course-meta-item">📍 ${escapeHtml(campusDisplay)}</span>` : '',
+      feeDisplay ? `<span class="course-meta-item"><strong>Fee:</strong> ${feeDisplay}</span>` : '',
+      engDisplay ? `<span class="course-meta-item"><strong>English:</strong> ${engDisplay}</span>` : '',
+      publishedValue(c.duration) ? `<span class="course-meta-item"><strong>Duration:</strong> ${escapeHtml(c.duration)}</span>` : '',
+      publishedValue(c.intake) ? `<span class="course-meta-item"><strong>Intake:</strong> ${escapeHtml(c.intake)}</span>` : '',
+      publishedValue(campusDisplay) ? `<span class="course-meta-item">📍 ${escapeHtml(campusDisplay)}</span>` : '',
     ].filter(Boolean);
-    const codeBadge = c.program_code ? `<span class="course-code-pill">${escapeHtml(c.program_code)}</span>` : '';
+    const codeBadge = publishedValue(c.program_code) ? `<span class="course-code-pill">${escapeHtml(c.program_code)}</span>` : '';
 
     return `
       <div class="course" data-course="${c.id}" role="button" tabindex="0">
@@ -932,7 +947,7 @@ function renderCourseCardsHtml(courses) {
             <h4>${escapeHtml(c.name)}</h4>
             ${codeBadge}
           </div>
-          <div class="course-meta">${metaChips.join('')}</div>
+          ${metaChips.length ? `<div class="course-meta">${metaChips.join('')}</div>` : ''}
           ${subjLabel}
         </div>
         <div class="course-side">
@@ -947,15 +962,15 @@ function renderCourseCardsHtml(courses) {
     return `<div class="empty">No matching courses were found for your current profile in this university. You can clear your search, update your profile, or explore another destination.<div style="margin-top:12px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><button type="button" class="pagination-btn" onclick="editProfile()">Edit profile</button><button type="button" class="pagination-btn" onclick="go('countries')">Explore destinations</button></div></div>`;
   }
   if (profileValid()) {
-    const matchedCourses = courses.filter(c => !c.eligibility || c.eligibility.result_group === 'matched');
-    const verifyCourses = courses.filter(c => c.eligibility && c.eligibility.result_group === 'verification');
+    const matchedCourses = courses.filter(c => c.eligibility?.result_group === 'matched');
+    const verifyCourses = courses.filter(c => !c.eligibility || c.eligibility.result_group === 'verification');
     let groupedHtml = '';
     if (matchedCourses.length) {
       groupedHtml += `<div class="course-group-head">Verified &amp; potential matches (${matchedCourses.length} on this page)</div>`;
       groupedHtml += matchedCourses.map(renderCourseCard).join('');
     }
     if (verifyCourses.length) {
-      groupedHtml += `<div class="course-group-head is-verify">More information required (${verifyCourses.length} on this page)</div>`;
+      if (matchedCourses.length) groupedHtml += `<div class="course-group-head is-verify">Other programs (${verifyCourses.length} on this page)</div>`;
       groupedHtml += verifyCourses.map(renderCourseCard).join('');
     }
     return groupedHtml;
@@ -984,13 +999,13 @@ function renderCoursePagination(meta) {
   if (!container) return;
   if (!meta || !meta.total_pages || meta.total_pages <= 1) {
     container.innerHTML = meta && meta.total_count
-      ? `<div class="pagination-bar"><span class="pagination-info">Showing ${meta.total_count} ${escapeHtml(levelText())} program(s) (${meta.verified_matches_count || 0} verified, ${meta.potential_matches_count || 0} potential, ${(meta.profile_incomplete_count || 0) + (meta.insufficient_info_count || 0)} incomplete · ${meta.total_available_count || meta.total_count} total)</span></div>`
+      ? `<div class="pagination-bar"><span class="pagination-info">Showing ${meta.total_count} ${escapeHtml(levelText())} program(s) (${meta.verified_matches_count || 0} verified, ${meta.potential_matches_count || 0} potential)</span></div>`
       : '';
     return;
   }
   container.innerHTML = `
     <div class="pagination-bar" role="navigation" aria-label="Course pages">
-      <span class="pagination-info">Page ${meta.page} of ${meta.total_pages} (${meta.total_count} displayed · ${meta.verified_matches_count || 0} verified, ${meta.potential_matches_count || 0} potential, ${(meta.profile_incomplete_count || 0) + (meta.insufficient_info_count || 0)} incomplete)</span>
+      <span class="pagination-info">Page ${meta.page} of ${meta.total_pages} (${meta.total_count} displayed · ${meta.verified_matches_count || 0} verified, ${meta.potential_matches_count || 0} potential)</span>
       <div class="pagination-actions">
         <button type="button" class="pagination-btn" id="coursePrevBtn" ${meta.has_prev ? '' : 'disabled'}>← Previous</button>
         <button type="button" class="pagination-btn" id="courseNextBtn" ${meta.has_next ? '' : 'disabled'}>Next →</button>
@@ -1137,21 +1152,22 @@ async function renderCourse() {
   }
 
   const ev = c.eligibility;
-  const annualFeeText = c.tuition_fee
+  const annualFeeText = publishedValue(c.tuition_fee)
     ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.tuition_fee)}${c.tuition_fee_period ? ' (' + escapeHtml(c.tuition_fee_period) + ')' : ''}${c.tuition_academic_year ? ' · Academic Year ' + escapeHtml(c.tuition_academic_year) : ''}`
     : '';
-  const semesterFeeText = c.semester_tuition_fee
+  const semesterFeeText = publishedValue(c.semester_tuition_fee)
     ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.semester_tuition_fee)} (per semester)${c.tuition_academic_year ? ' · Academic Year ' + escapeHtml(c.tuition_academic_year) : ''}`
     : '';
-  const totalFeeText = c.total_program_fee
+  const totalFeeText = publishedValue(c.total_program_fee)
     ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.total_program_fee)} (total program)`
     : '';
-  const mandatoryFeesText = c.additional_mandatory_fees ? escapeHtml(c.additional_mandatory_fees) : '';
-  const appFeeText = c.application_fee ? escapeHtml(c.application_fee) : '';
-  const depositText = c.initial_deposit ? escapeHtml(c.initial_deposit) : '';
+  const mandatoryFeesText = publishedValue(c.additional_mandatory_fees) ? escapeHtml(c.additional_mandatory_fees) : '';
+  const appFeeText = publishedValue(c.application_fee) ? escapeHtml(c.application_fee) : '';
+  const depositText = publishedValue(c.initial_deposit) ? escapeHtml(c.initial_deposit) : '';
 
+  const hasTuition = Boolean(annualFeeText || semesterFeeText || totalFeeText);
   const tuitionUrl = safeHttpUrl(c.tuition_source_url || ((annualFeeText || semesterFeeText || totalFeeText) ? c.official_source_url : ''));
-  const tuitionLinkHtml = tuitionUrl && (annualFeeText || semesterFeeText || totalFeeText || mandatoryFeesText)
+  const tuitionLinkHtml = tuitionUrl && hasTuition
     ? `<a href="${escapeHtml(tuitionUrl)}" target="_blank" rel="noopener noreferrer">Official Tuition Fee Page ↗</a>`
     : '';
 
@@ -1174,15 +1190,19 @@ async function renderCourse() {
         ? `<div class="scholarship-card"><p>${escapeHtml(c.scholarship_details)}</p></div>`
         : '');
 
-  const hasVerifiedMoi = c.moi_policy && c.moi_policy !== 'unavailable';
+  const hasVerifiedMoi = publishedValue(c.moi_policy) && publishedValue(c.moi_policy_label);
   const moiUrl = safeHttpUrl(c.moi_source_url);
   const moiHtml = hasVerifiedMoi
     ? `${escapeHtml(c.moi_policy_label || '')}${c.moi_notes ? ' — ' + escapeHtml(c.moi_notes) : ''}${moiUrl ? ` · <a href="${escapeHtml(moiUrl)}" target="_blank" rel="noopener noreferrer">Official MOI Verification Link ↗</a>` : ''}`
     : '';
 
-  const ieltsFormatted = formatIeltsRequirement(c);
+  // Keep official band thresholds even when no student bands were supplied.
+  const bandRule = ev?.comparisons?.find(row => /^IELTS Band Minimums/i.test(row.label) && publishedValue(row.required));
+  const directIelts = formatIeltsRequirement(c);
+  const overallRule = ev?.comparisons?.find(row => /^IELTS Overall/i.test(row.label) && /^\d(?:\.\d)?$/.test(row.required));
+  const ieltsFormatted = [directIelts || (overallRule ? 'Overall ' + escapeHtml(overallRule.required) : ''), bandRule && !directIelts.includes('Min bands:') ? escapeHtml(bandRule.required) : ''].filter(Boolean).join(' · ');
   const pteFormatted = formatPteRequirement(c);
-  const engUrl = safeHttpUrl(c.english_requirements_source_url || c.official_source_url);
+  const engUrl = safeHttpUrl(c.english_requirements_source_url || bandRule?.official_source || overallRule?.official_source || c.official_source_url);
   const engSourceHtml = engUrl
     ? `<a href="${escapeHtml(engUrl)}" target="_blank" rel="noopener noreferrer">Official English Requirements ↗</a>`
     : '';
@@ -1195,7 +1215,7 @@ async function renderCourse() {
   ) ? '' : appLinkRaw;
   const sourceLinks = [
     ['Official Course Page', safeHttpUrl(c.official_source_url)],
-    ['Official Tuition Fee Page', safeHttpUrl(c.tuition_source_url)],
+    ['Official Tuition Fee Page', hasTuition && safeHttpUrl(c.tuition_source_url)],
     ['Official Academic Requirements', safeHttpUrl(c.entry_requirements_source_url)],
     ['Official English Language Requirements', safeHttpUrl(c.english_requirements_source_url)],
     ['Official Scholarship Page', safeHttpUrl(c.scholarship_source_url)],
@@ -1223,8 +1243,8 @@ async function renderCourse() {
       ['English', catMap.english],
       ['Subject', catMap.subject],
       ['Teaching Language', catMap.teaching_language],
-      ['Financial Info', catMap.financial]
-    ].filter(([, item]) => Boolean(item));
+      ['Financial Info', hasTuition && catMap.financial]
+    ].filter(([, item]) => showAssessment(item, item?.status_label));
     const categoryPillsHtml = catItems.length
       ? `<div class="elig-cat-strip">${catItems.map(([title, item]) => {
           const cls = statusDotMap[item.status_color] || 'is-grey';
@@ -1232,7 +1252,11 @@ async function renderCourse() {
         }).join('')}</div>`
       : '';
 
-    const compareRows = (ev.comparisons || []).length
+    const comparisons = (ev.comparisons || []).filter(row =>
+      (hasTuition || row.label !== 'International Tuition & Funding') &&
+      publishedValue(row.required) && showAssessment(row, row.status_text || (row.met ? 'Satisfied' : row.gap))
+    );
+    const compareRows = comparisons.length
       ? `
         <div class="compare-table-wrap">
           <table class="compare-table">
@@ -1247,7 +1271,7 @@ async function renderCourse() {
               </tr>
             </thead>
             <tbody>
-              ${ev.comparisons.map(row => {
+              ${comparisons.map(row => {
                 const rowColor = row.status_color || (row.met ? 'green' : 'red');
                 const cls = statusDotMap[rowColor] || 'is-grey';
                 const statusText = row.status_text || (row.met ? 'Satisfied' : (row.gap || 'Below minimum'));
@@ -1262,7 +1286,7 @@ async function renderCourse() {
                 return `
                   <tr>
                     <td data-label="Requirement"><strong>${escapeHtml(row.label)}</strong>${reasonHtml}</td>
-                    <td data-label="University Requirement">${escapeHtml(row.required || 'Unavailable')}</td>
+                    <td data-label="University Requirement">${escapeHtml(row.required)}</td>
                     <td data-label="Student Qualification">${escapeHtml(row.student || '—')}</td>
                     <td data-label="Status"><span class="compare-status-pill ${cls}"><span class="elig-dot ${cls}" aria-hidden="true"></span>${escapeHtml(statusText)}</span></td>
                     <td data-label="Required Improvement">${escapeHtml(impText)}</td>
@@ -1293,39 +1317,23 @@ async function renderCourse() {
     const evSourceHtml = (evSources.length
       ? `<p style="margin:8px 0 0;font-size:12px;color:#4f6180"><strong>Verified source:</strong> ${evSources.slice(0, 2).map(u => `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">Official Requirement Source ↗</a>`).join(' · ')}</p>`
       : '') + inheritedHtml + pathwayHtml;
-    const subjCategoryHtml = ev.subject_category_label
+    const subjCategoryHtml = publishedValue(ev.subject_category_label) && !['not_provided', 'needs_verification'].includes(ev.subject_status)
       ? `<div style="margin-top:6px"><span class="subject-match-pill ${ev.overall_status === 'not_eligible' ? 'is-unmet' : (ev.subject_status === 'not_provided' || ev.subject_status === 'needs_verification' ? 'is-neutral' : '')}">${escapeHtml(ev.subject_category_label)}</span></div>`
       : '';
 
-    const missingStu = Array.isArray(ev.missing_student_information) ? ev.missing_student_information : [];
-    const missingUni = Array.isArray(ev.missing_university_information) ? ev.missing_university_information : [];
-    const missingStuHtml = missingStu.length
-      ? `<li><strong>Needed from your profile:</strong> ${escapeHtml(missingStu.join(', '))}</li>`
-      : '';
-    const missingUniHtml = missingUni.length
-      ? `<li><strong>Unavailable from university source:</strong> ${escapeHtml(missingUni.join(', '))}</li>`
-      : '';
-    const breakdownHtml = (missingStuHtml || missingUniHtml)
-      ? `<ul class="elig-reasons" style="margin-top:6px">${missingStuHtml}${missingUniHtml}</ul>`
-      : '';
-    const fallbackReasonsHtml = (!compareRows && (ev.reasons || []).length)
-      ? `<ul class="elig-reasons">${ev.reasons.map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>`
-      : '';
-
-    eligibilityHtml = `
+    const showOverall = ev.result_group !== 'verification' && publishedValue(ev.status_label);
+    if (compareRows || categoryPillsHtml || subjCategoryHtml || showOverall) eligibilityHtml = `
       <div class="elig-panel">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <strong style="font-size:14.5px">Profile-Based Eligibility &amp; Subject Assessment</strong>
-          <span class="${badgeClass(ev.overall_status)}">${escapeHtml(ev.status_label)}</span>
+          ${showOverall ? `<span class="${badgeClass(ev.overall_status)}">${escapeHtml(ev.status_label)}</span>` : ''}
         </div>
         ${categoryPillsHtml}
         ${subjCategoryHtml}
-        <p style="margin:10px 0 4px;font-size:13.5px;line-height:1.55;color:#1d3257">${escapeHtml(ev.summary)}</p>
-        ${breakdownHtml}
-        ${fallbackReasonsHtml}
         ${compareRows}
         ${evSourceHtml}
-        <p style="margin:10px 0 0;font-size:12px;color:#4f6180"><strong>Scholarship Eligibility:</strong> ${escapeHtml(ev.scholarship_status)} — ${escapeHtml(ev.scholarship_note)}</p>
+        ${scholarships.length && publishedValue(ev.scholarship_status) && !/pending|unavailable|not published/i.test(ev.scholarship_status)
+          ? `<p><strong>Scholarship Eligibility:</strong> ${escapeHtml(ev.scholarship_status)}</p>` : ''}
       </div>
     `;
   }
@@ -1344,14 +1352,14 @@ async function renderCourse() {
   const rawSections = [
     ['Course Overview, Department & Campus', [
       infoBoxHtml('Degree level', escapeHtml(c.degree_label || levelText())),
-      infoBoxHtml('Teaching language', escapeHtml(c.teaching_language || 'Unknown')),
+      infoBoxHtml('Teaching language', escapeHtml(c.teaching_language || '')),
       infoBoxHtml('Official course code', c.program_code ? escapeHtml(c.program_code) : ''),
       infoBoxHtml('Faculty / Department', c.faculty_department ? escapeHtml(c.faculty_department) : ''),
-      infoBoxHtml('Campus location', escapeHtml(c.campus || currentUni.location || '')),
+      infoBoxHtml('Campus location', escapeHtml(c.campus || '')),
       infoBoxHtml('Study mode', c.study_mode ? escapeHtml(c.study_mode) : ''),
       infoBoxHtml('Course description', c.course_overview ? escapeHtml(c.course_overview) : '', true)
     ], false],
-    ['International Tuition Fee', [
+    [hasTuition ? 'International Tuition Fee' : 'Other fees and deposits', [
       infoBoxHtml('International student tuition fee', annualFeeText),
       infoBoxHtml('Semester tuition fee', semesterFeeText),
       infoBoxHtml('Total program fee (separate)', totalFeeText),
@@ -1384,12 +1392,12 @@ async function renderCourse() {
     ] : [], false],
     ['Duration, Intake and Deadlines', [
       infoBoxHtml('Available intakes', c.intake ? escapeHtml(c.intake) : ''),
-      infoBoxHtml('Course duration & study mode', [c.duration, c.study_mode].filter(Boolean).map(escapeHtml).join(' · ')),
+      infoBoxHtml('Course duration & study mode', [c.duration, c.study_mode].filter(publishedValue).map(escapeHtml).join(' · ')),
       infoBoxHtml('Application opening date', c.application_opening_date ? escapeHtml(c.application_opening_date) : ''),
       infoBoxHtml('Application deadline', c.application_deadline ? escapeHtml(c.application_deadline) : '')
     ], false],
-    ['Official Course, Admission, Fee and Application Links', sourceChipsHtml, true],
-    ['Last Verified Date', `<p class="secondary" style="font-size:13px;margin:0">${verifiedDisplay ? 'Last verified on ' + escapeHtml(verifiedDisplay) : 'Not yet verified from an official course source.'}</p>`, true]
+    [hasTuition ? 'Official Course, Admission, Fee and Application Links' : 'Official Course and Application Links', sourceChipsHtml, true],
+    ['Last Verified Date', verifiedDisplay ? `<p style="font-size:13px;margin:0">Last verified on ${escapeHtml(verifiedDisplay)}</p>` : '', true]
   ];
 
   let secNum = 0;
@@ -1513,14 +1521,9 @@ async function renderAuto() {
       ${summaryCountries.map(country => {
         const eligibleCourses = country.eligible_courses || 0;
         const potentialCourses = country.potential_courses || 0;
-        const profileIncompleteCourses = country.profile_incomplete_courses || 0;
-        const verificationCourses = country.verification_courses || 0;
         const badges = [];
         if (eligibleCourses > 0) badges.push(`<span class="elig-badge elig-eligible">${eligibleCourses} Verified Match</span>`);
         if (potentialCourses > 0) badges.push(`<span class="elig-badge elig-potentially_eligible">${potentialCourses} Potential Match</span>`);
-        if (profileIncompleteCourses > 0 || (verificationCourses > 0 && eligibleCourses === 0 && potentialCourses === 0)) {
-          badges.push(`<span class="elig-badge elig-insufficient_info">${profileIncompleteCourses + verificationCourses} More Info Required</span>`);
-        }
         const statusSummary = badges.length ? badges.join(' ') : `<span class="tag">${country.universities_count} University(ies)</span>`;
 
         return `

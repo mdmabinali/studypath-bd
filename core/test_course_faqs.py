@@ -196,3 +196,233 @@ class TestCourseFAQs(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn('Cookie', resp.get('Vary', ''))
         self.assertIn('no-store', resp.get('Cache-Control', ''))
+
+    def test_study_path_7e3_visibility_inherited_fees_cityu_and_guelph(self):
+        from datetime import date
+        from decimal import Decimal
+        from django.test import override_settings
+        from core.models import (
+            Country,
+            Course,
+            StudentProfile,
+            University,
+            UniversityAdmissionPolicy,
+        )
+        from core.views import invalidate_public_catalog_cache
+
+        invalidate_public_catalog_cache()
+        countries = {}
+        for idx, (cname, cslug) in enumerate([
+            ('Australia', 'australia'),
+            ('United Kingdom', 'united-kingdom'),
+            ('Canada', 'canada'),
+            ('New Zealand', 'new-zealand'),
+            ('Malaysia', 'malaysia'),
+            ('South Korea', 'south-korea'),
+        ], start=1):
+            countries[cslug], _ = Country.objects.get_or_create(
+                slug=cslug,
+                defaults={'name': cname, 'display_order': idx, 'is_active': True},
+            )
+
+        ca = countries['canada']
+        cityu = University.objects.create(
+            country=ca,
+            name='CityU Seattle Canada Test',
+            slug='cityu-seattle-canada-test',
+            official_website='https://cityuniversity.ca/',
+            is_active=True,
+        )
+        Course.objects.create(
+            university=cityu,
+            name='Master of Counselling',
+            degree_level=Course.DEGREE_MASTERS,
+            teaching_language='Unknown',
+            is_active=True,
+            is_approved=True,
+        )
+
+        guelph = University.objects.create(
+            country=ca,
+            name='Guelph MEng Visibility Test',
+            slug='guelph-meng-visibility-test',
+            official_website='https://www.uoguelph.ca/',
+            is_active=True,
+        )
+        UniversityAdmissionPolicy.objects.create(
+            university=guelph,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_DEGREE,
+            policy_type=UniversityAdmissionPolicy.TYPE_TUITION,
+            degree_level=Course.DEGREE_MASTERS,
+            tuition_annual_fee=Decimal('21500.00'),
+            tuition_semester_fee=Decimal('7150.00'),
+            tuition_total_fee=Decimal('43000.00'),
+            tuition_currency='CAD',
+            min_ielts_overall=Decimal('6.5'),
+            min_ielts_listening=Decimal('6.0'),
+            min_ielts_reading=Decimal('6.0'),
+            min_ielts_writing=Decimal('6.0'),
+            min_ielts_speaking=Decimal('6.0'),
+            verification_status='VERIFIED',
+            verification_date=date(2026, 6, 1),
+            is_active=True,
+        )
+        Course.objects.create(
+            university=guelph,
+            name='Master of Engineering (M.Eng.)',
+            degree_level=Course.DEGREE_MASTERS,
+            teaching_language='Unknown',
+            application_fee='CAD 100',
+            is_active=True,
+            is_approved=True,
+        )
+        Course.objects.create(
+            university=guelph,
+            name='Zero Tuition Program Test',
+            degree_level=Course.DEGREE_MASTERS,
+            tuition_fee=Decimal('0.00'),
+            currency='CAD',
+            application_fee='CAD 50',
+            is_active=True,
+            is_approved=True,
+        )
+
+        # Ensure all 6 countries have an active Bachelor's and Master's program for summary/filter tests
+        for cslug, country_obj in countries.items():
+            if cslug == 'canada':
+                u_extra = guelph
+            else:
+                u_extra, _ = University.objects.get_or_create(
+                    slug=f'uni-{cslug}-7e3',
+                    defaults={
+                        'country': country_obj,
+                        'name': f'{country_obj.name} University 7E3',
+                        'official_website': f'https://example.{cslug}.edu/',
+                        'is_active': True,
+                    },
+                )
+            Course.objects.create(
+                university=u_extra,
+                name=f'Bachelor of Computer Science ({cslug})',
+                degree_level=Course.DEGREE_BACHELORS,
+                is_active=True,
+                is_approved=True,
+            )
+            Course.objects.create(
+                university=u_extra,
+                name=f'Master of Data Science ({cslug})',
+                degree_level=Course.DEGREE_MASTERS,
+                is_active=True,
+                is_approved=True,
+            )
+
+        invalidate_public_catalog_cache()
+
+        # 1. Synthetic CSE Bachelor profile: CityU (Masters only) excluded with 200 empty list
+        save_bach = self.client.post(
+            '/api/profile/',
+            {
+                'first_name': 'Nadia',
+                'last_name': 'CSEBach',
+                'mobile': '01711223344',
+                'email': 'nadia.bach7e3@example.com',
+                'ssc_gpa': '5.00',
+                'ssc_passing_year': '2022',
+                'hsc_gpa': '5.00',
+                'hsc_passing_year': '2024',
+                'ielts_overall': '8.0',
+            },
+        )
+        self.assertEqual(save_bach.status_code, 200)
+
+        r_cityu_bach = self.client.get('/api/universities/?country=canada&q=CityU')
+        self.assertEqual(r_cityu_bach.status_code, 200)
+        self.assertEqual(r_cityu_bach.json()['total_count'], 0)
+        self.assertEqual(r_cityu_bach.json()['results'], [])
+
+        r_cityu_courses_bach = self.client.get('/api/universities/cityu-seattle-canada-test/courses/')
+        self.assertEqual(r_cityu_courses_bach.status_code, 200)
+        self.assertEqual(r_cityu_courses_bach.json()['total_count'], 0)
+        self.assertEqual(r_cityu_courses_bach.json()['courses'], [])
+
+        r_sum_bach = self.client.get('/api/recommendations/summary/')
+        self.assertEqual(r_sum_bach.status_code, 200)
+        self.assertEqual(r_sum_bach.json()['study_level'], Course.DEGREE_BACHELORS)
+        self.assertEqual(len(r_sum_bach.json()['countries']), 6)
+
+        ca_sum_bach = next(c for c in r_sum_bach.json()['countries'] if c['slug'] == 'canada')
+
+        # 2. Switch profile to CSE Master with IELTS 8.0 and no bands
+        save_mast = self.client.post(
+            '/api/profile/',
+            {
+                'first_name': 'Nadia',
+                'last_name': 'CSEMast',
+                'mobile': '01711223344',
+                'email': 'nadia.bach7e3@example.com',
+                'ssc_gpa': '5.00',
+                'ssc_passing_year': '2018',
+                'hsc_gpa': '5.00',
+                'hsc_passing_year': '2020',
+                'bachelor_cgpa': '3.55',
+                'bachelor_passing_year': '2024',
+                'bachelor_subject_raw': 'Computer Science',
+                'ielts_overall': '8.0',
+            },
+        )
+        self.assertEqual(save_mast.status_code, 200)
+
+        r_sum_mast = self.client.get('/api/recommendations/summary/')
+        self.assertEqual(r_sum_mast.status_code, 200)
+        self.assertEqual(r_sum_mast.json()['study_level'], Course.DEGREE_MASTERS)
+        ca_sum = next(c for c in r_sum_mast.json()['countries'] if c['slug'] == 'canada')
+        self.assertGreaterEqual(ca_sum['universities_count'], 2)
+        self.assertGreater(ca_sum['universities_count'], ca_sum_bach['universities_count'] - 1)
+
+        # Partial CityU Master's course retained consistently across list & courses API
+        r_cityu_mast = self.client.get('/api/universities/?country=canada&q=CityU')
+        self.assertEqual(r_cityu_mast.status_code, 200)
+        self.assertEqual(r_cityu_mast.json()['total_count'], 1)
+        self.assertEqual(r_cityu_mast.json()['results'][0]['relevant_courses_count'], 1)
+
+        r_cityu_courses_mast = self.client.get('/api/universities/cityu-seattle-canada-test/courses/')
+        self.assertEqual(r_cityu_courses_mast.status_code, 200)
+        self.assertEqual(r_cityu_courses_mast.json()['total_count'], 1)
+        self.assertEqual(r_cityu_courses_mast.json()['courses'][0]['name'], 'Master of Counselling')
+
+        # Pagination on Canada Master's list (page_size=1)
+        p1 = self.client.get('/api/universities/?country=canada&page=1&page_size=1').json()
+        p2 = self.client.get('/api/universities/?country=canada&page=2&page_size=1').json()
+        self.assertGreaterEqual(p1['total_pages'], 2)
+        self.assertTrue(p1['has_next'])
+        self.assertTrue(p2['has_prev'])
+        self.assertNotEqual(p1['results'][0]['id'], p2['results'][0]['id'])
+
+        # Guelph inherited annual/semester/total fees (Decimal serialized) + IELTS bands preserved
+        r_guelph = self.client.get('/api/universities/guelph-meng-visibility-test/courses/')
+        self.assertEqual(r_guelph.status_code, 200)
+        by_name = {c['name']: c for c in r_guelph.json()['courses']}
+        meng = by_name['Master of Engineering (M.Eng.)']
+        self.assertEqual(meng['tuition_fee'], '21,500.00')
+        self.assertEqual(meng['semester_tuition_fee'], '7,150.00')
+        self.assertEqual(meng['total_program_fee'], '43,000.00')
+        self.assertEqual(meng['currency'], 'CAD')
+        self.assertEqual(meng['application_fee'], 'CAD 100')
+        comp_map = {row['label']: row for row in meng['eligibility']['comparisons']}
+        overall_key = next(k for k in comp_map if k.startswith('IELTS Overall'))
+        bands_key = next(k for k in comp_map if k.startswith('IELTS Band Minimums'))
+        self.assertEqual(comp_map[overall_key]['required'], '6.5')
+        self.assertEqual(comp_map[overall_key]['status_text'], 'Satisfied')
+        self.assertIn('6.0', comp_map[bands_key]['required'])
+
+        zero_course = by_name['Zero Tuition Program Test']
+        self.assertEqual(zero_course['tuition_fee'], '0.00')
+        self.assertEqual(zero_course['application_fee'], 'CAD 50')
+
+        # 503 requires retry, then succeeds cleanly
+        with override_settings(DEBUG=True):
+            r_503 = self.client.get('/api/universities/guelph-meng-visibility-test/courses/?q=__qa_sim_503')
+            self.assertEqual(r_503.status_code, 503)
+            r_retry = self.client.get('/api/universities/guelph-meng-visibility-test/courses/?q=__qa_sim_503')
+            self.assertEqual(r_retry.status_code, 200)
+            self.assertGreaterEqual(r_retry.json()['total_count'], 1)
