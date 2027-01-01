@@ -923,12 +923,30 @@ def _policy_matches_course(policy, course):
     if scope == UniversityAdmissionPolicy.SCOPE_CAMPUS:
         course_campus = (course.campus or '').lower()
         pol_campus = (policy.campus.name if policy.campus_id else '').lower()
-        return bool(pol_campus and (pol_campus in course_campus or course_campus in pol_campus))
+        return bool(course_campus.strip() and pol_campus.strip() and (pol_campus in course_campus or course_campus in pol_campus))
     if scope in (UniversityAdmissionPolicy.SCOPE_FACULTY, UniversityAdmissionPolicy.SCOPE_DEPARTMENT):
         course_fac = (course.faculty_department or '').lower()
         pol_fac = (policy.faculty_name or policy.department_name or (policy.faculty.faculty_name if policy.faculty_id else '')).lower()
         return bool(pol_fac and course_fac and (pol_fac in course_fac or course_fac in pol_fac))
     return False
+
+
+def _has_fee_amount(policy):
+    return any(x is not None for x in (
+        policy.tuition_annual_fee, policy.tuition_semester_fee, policy.tuition_total_fee,
+    ))
+
+
+def tuition_coverage_kind(course, policies):
+    """Disjoint course-level counts. A credit rate is reported separately."""
+    if any(x is not None for x in (
+        course.tuition_fee, course.semester_tuition_fee, course.total_program_fee,
+    )):
+        return 'direct'
+    if any(p.university_id == course.university_id and _has_fee_amount(p)
+           and _policy_matches_course(p, course) for p in policies):
+        return 'inherited'
+    return 'missing'
 
 
 def resolve_effective_course_policies(course, policies=None, pre_sorted=False):
@@ -1074,7 +1092,7 @@ def resolve_effective_course_policies(course, policies=None, pre_sorted=False):
                 _record_prov(pol, 'Teaching Language Policy')
 
         if resolved['tuition_annual_fee'] is None and resolved['tuition_semester_fee'] is None and resolved['tuition_total_fee'] is None:
-            if pol.tuition_annual_fee or pol.tuition_semester_fee or pol.tuition_total_fee:
+            if _has_fee_amount(pol):
                 resolved['tuition_annual_fee'] = pol.tuition_annual_fee
                 resolved['tuition_semester_fee'] = pol.tuition_semester_fee
                 resolved['tuition_total_fee'] = pol.tuition_total_fee
@@ -1255,15 +1273,10 @@ def get_phase5_policy_metrics():
     ):
         lang_pol_map.setdefault(pol.university_id, []).append(pol)
 
-    fee_pol_unis = set(
-        verified_policies.filter(
-            policy_type=UniversityAdmissionPolicy.TYPE_TUITION,
-        ).filter(
-            Q(tuition_annual_fee__isnull=False)
-            | Q(tuition_semester_fee__isnull=False)
-            | Q(tuition_total_fee__isnull=False)
-        ).values_list('university_id', flat=True)
-    )
+    fee_by_uni = {}
+    for policy in verified_policies.select_related('campus', 'faculty'):
+        if _has_fee_amount(policy):
+            fee_by_uni.setdefault(policy.university_id, []).append(policy)
 
     inherited_acad_count = active_courses_qs.filter(university_id__in=bd_pol_unis).exclude(id__in=direct_acad_ids).count()
     inherited_eng_count = active_courses_qs.filter(university_id__in=eng_pol_unis).exclude(id__in=direct_eng_ids).count()
@@ -1302,12 +1315,10 @@ def get_phase5_policy_metrics():
             cb['unknown'] += 1
 
     teaching_lang_verified_total = lang_direct + lang_policy
-    direct_tuition_cnt = active_courses_qs.filter(
-        Q(tuition_fee__isnull=False) | Q(semester_tuition_fee__isnull=False) | Q(total_program_fee__isnull=False)
-    ).count()
-    inherited_tuition_cnt = active_courses_qs.filter(university_id__in=fee_pol_unis).filter(
-        tuition_fee__isnull=True, semester_tuition_fee__isnull=True, total_program_fee__isnull=True
-    ).count()
+    fee_kinds = [tuition_coverage_kind(c, fee_by_uni.get(c.university_id, ()))
+                 for c in active_courses]
+    direct_tuition_cnt = fee_kinds.count('direct')
+    inherited_tuition_cnt = fee_kinds.count('inherited')
 
     course_uni_ids = set(c.university_id for c in active_courses)
     total_active_universities = University.objects.filter(is_active=True, country__is_active=True).count()

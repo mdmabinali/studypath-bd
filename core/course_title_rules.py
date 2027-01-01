@@ -56,10 +56,11 @@ _NON_PROGRAM_TITLE_RE = re.compile(
     r"|^degree\s+in\s+[a-z\s]+$"
     r"|^bachelor\s+degree$"
     r"|^formal\s+online$"
-    r"|^master['’]s(?:\s+and)?$"
+    r"|^master['’]s(?:\s+and|\s+programs)?$"
+    r"|^online\s+msc\s+courses$"
     r"|^master['’]s\s+certificate$"
     r"|^pre-?mba(?:\s*>)?$"
-    r"|\bdegree\s+(?:framework|requirements)$"
+    r"|\bdegree\s+(?:framework|requirements)(?:\s+overview)?$"
     r"|^(?:major|joint\s+honours)\s*\(arts\)$"
     r"|^joint\s+honours$"
     r"|^(?:undergraduate|graduate)(?:\s*\((?:undergraduate|graduate)\s+major\))?$"
@@ -69,7 +70,7 @@ _NON_PROGRAM_TITLE_RE = re.compile(
     r"|^my\s+mba\s*\+"
     r"|^master\s+of\s+central\s+banking\s+program\s+untuk\b"
     r"|ranked\s+number\s+1\s+in\s+australia\s+by\s+qs"
-    r"|\bopen\s+(?:day|evening)\b"
+    r"|\bopen\s+(?:day|evening|house)\b"
     r"|\balumni$"
     r"|\bnewsroom\s*\((?:undergraduate|graduate)\s+major\)$"
     r"|^(?:interview\s+notice|admissions?\s+guide)\s+for\s+international"
@@ -100,7 +101,7 @@ _NON_PROGRAM_URL_RE = re.compile(
     re.I,
 )
 _SAFE_WRAPPER_RE = re.compile(
-    r"^(?:find\s+out\s+more(?:\s+about\s+the)?|more\s+info\s+about|20\d{2}-20\d{2}\s+Academic\s+Calendar)\s*",
+    r"^(?:find\s+out\s+more(?:\s+about\s+the)?|more\s+info\s+about|20\d{2}-20\d{2}\s+Academic\s+Calendar|Undergraduate\s+Admissions)\s*",
     re.I,
 )
 
@@ -121,11 +122,16 @@ def extract_title_embedded_metadata(title):
     m_dur = re.search(r'\bDuration[:\s]+([0-9]+\s*(?:years?|months?)(?:\s+full-time)?)', raw, re.I)
     if m_dur:
         meta['duration'] = m_dur.group(1).strip()
+    else:
+        m_bath = re.search(r'\s*[–—-]\s*(\d+(?:\s*to\s*\d+)?\s*(?:years?|months?))\s+(full-time|part-time(?:\s+distance\s+learning)?)\s*$', raw, re.I)
+        if m_bath:
+            meta['duration'] = m_bath.group(1).strip()
+            meta['study_mode'] = m_bath.group(2).strip()
     m_start = re.search(r'(?:\|\s*)?(?:start\s+date|entry\s+year)[:\s]+([A-Za-z0-9\s,/-]{3,32}?)(?=\s*\||$|\s+Duration|\s+Study\s+mode|\s+Typical\s+offer)', raw, re.I)
     if m_start:
         meta['intake'] = m_start.group(1).strip()
     m_mode = re.search(r'(?:\|\s*)?study\s+mode[:\s]+([A-Za-z0-9\s,/-]{3,32}?)(?=\s*\||$|\s+Typical\s+offer)', raw, re.I)
-    if m_mode:
+    if m_mode and not meta['study_mode']:
         meta['study_mode'] = m_mode.group(1).strip()
     return meta
 
@@ -140,6 +146,12 @@ def clean_program_title(title):
         value = m_parens.group(1).strip()
     else:
         value = _SAFE_WRAPPER_RE.sub('', value).strip(' -|:•>')
+    value = re.sub(
+        r'\s*[–—-]\s*\d+(?:\s*to\s*\d+)?\s*(?:years?|months?)\s+(?:full-time|part-time(?:\s+distance\s+learning)?)\s*$',
+        '',
+        value,
+        flags=re.I,
+    )
     value = re.sub(
         r'\s*\|\s*UniSC\s*\|\s*University\s+of\s+the\s+Sunshine\s+Coast.*$',
         '',

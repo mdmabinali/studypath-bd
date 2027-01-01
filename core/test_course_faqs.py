@@ -426,3 +426,206 @@ class TestCourseFAQs(TestCase):
             r_retry = self.client.get('/api/universities/guelph-meng-visibility-test/courses/?q=__qa_sim_503')
             self.assertEqual(r_retry.status_code, 200)
             self.assertGreaterEqual(r_retry.json()['total_count'], 1)
+
+    def test_phase8a_tuition_scope_zero_campus_degree_and_policy_priority(self):
+        from datetime import date
+        from decimal import Decimal
+        from core.models import (
+            Campus,
+            Country,
+            Course,
+            University,
+            UniversityAdmissionPolicy,
+        )
+        from core.services.policy_engine import (
+            get_phase5_policy_metrics,
+            resolve_effective_course_policies,
+            tuition_coverage_kind,
+        )
+
+        country, _ = Country.objects.get_or_create(
+            slug='australia',
+            defaults={'name': 'Australia', 'display_order': 1, 'is_active': True},
+        )
+        uni = University.objects.create(
+            country=country,
+            name='Scope Test University',
+            slug='scope-test-university-8a',
+            official_website='https://scope.example.edu/',
+            is_active=True,
+        )
+        north_campus = Campus.objects.create(university=uni, name='North Campus', city='Sydney', is_main=True)
+
+        # Policies across scopes + explicit zero + Bangladesh priority
+        p_uni = UniversityAdmissionPolicy.objects.create(
+            university=uni,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_UNIVERSITY,
+            policy_type=UniversityAdmissionPolicy.TYPE_TUITION,
+            degree_level=Course.DEGREE_MASTERS,
+            tuition_annual_fee=Decimal('40000.00'),
+            tuition_currency='AUD',
+            verification_status='VERIFIED',
+            verification_date=date(2026, 7, 1),
+            is_active=True,
+        )
+        p_deg_bd = UniversityAdmissionPolicy.objects.create(
+            university=uni,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_DEGREE,
+            policy_type=UniversityAdmissionPolicy.TYPE_ENGLISH,
+            degree_level=Course.DEGREE_MASTERS,
+            applicant_country='Bangladesh',
+            min_ielts_overall=Decimal('6.5'),
+            tuition_annual_fee=Decimal('38000.00'),
+            tuition_currency='AUD',
+            verification_status='VERIFIED',
+            is_active=True,
+        )
+        p_campus = UniversityAdmissionPolicy.objects.create(
+            university=uni,
+            campus=north_campus,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_CAMPUS,
+            policy_type=UniversityAdmissionPolicy.TYPE_ENGLISH,
+            degree_level=Course.DEGREE_MASTERS,
+            min_ielts_overall=Decimal('7.0'),
+            min_hsc_gpa=Decimal('4.50'),
+            teaching_language='English',
+            tuition_annual_fee=Decimal('0.00'),
+            tuition_currency='AUD',
+            verification_status='VERIFIED',
+            is_active=True,
+        )
+        p_fac = UniversityAdmissionPolicy.objects.create(
+            university=uni,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_FACULTY,
+            policy_type=UniversityAdmissionPolicy.TYPE_TUITION,
+            degree_level=Course.DEGREE_MASTERS,
+            faculty_name='Engineering',
+            tuition_annual_fee=Decimal('35000.00'),
+            tuition_currency='AUD',
+            verification_status='VERIFIED',
+            is_active=True,
+        )
+
+        # 1. Empty campus must NEVER match SCOPE_CAMPUS (for any policy type); falls back to degree policy
+        c_empty_campus = Course.objects.create(
+            university=uni,
+            name='Master of Arts Empty Campus',
+            degree_level=Course.DEGREE_MASTERS,
+            campus='',
+            faculty_department='Humanities',
+            is_active=True,
+            is_approved=True,
+        )
+        res_empty = resolve_effective_course_policies(c_empty_campus)
+        self.assertEqual(res_empty['tuition_annual_fee'], Decimal('38000.00'))
+        self.assertEqual(res_empty['min_ielts_overall'], Decimal('6.5'))
+        self.assertIsNone(res_empty['min_hsc_gpa'])
+        self.assertEqual(tuition_coverage_kind(c_empty_campus, [p_campus]), 'missing')
+        self.assertEqual(tuition_coverage_kind(c_empty_campus, [p_uni]), 'inherited')
+
+        # 2. North Campus course with Humanities faculty matches p_campus (explicit 0.00 wins over p_deg/p_uni!)
+        c_north = Course.objects.create(
+            university=uni,
+            name='Master of Media North Campus',
+            degree_level=Course.DEGREE_MASTERS,
+            campus='North Campus',
+            faculty_department='Humanities',
+            is_active=True,
+            is_approved=True,
+        )
+        res_north = resolve_effective_course_policies(c_north)
+        self.assertEqual(res_north['tuition_annual_fee'], Decimal('0.00'))
+        self.assertEqual(res_north['min_ielts_overall'], Decimal('7.0'))
+        self.assertEqual(res_north['teaching_language'], 'English')
+        self.assertEqual(tuition_coverage_kind(c_north, [p_campus]), 'inherited')
+
+        # 3. Faculty/Department beats Campus priority (Engineering + North Campus -> 35000 from faculty beats 0 from campus)
+        c_fac = Course.objects.create(
+            university=uni,
+            name='Master of Software Engineering',
+            degree_level=Course.DEGREE_MASTERS,
+            campus='North Campus',
+            faculty_department='Faculty of Engineering',
+            is_active=True,
+            is_approved=True,
+        )
+        res_fac = resolve_effective_course_policies(c_fac)
+        self.assertEqual(res_fac['tuition_annual_fee'], Decimal('35000.00'))
+
+        # 4. Direct explicit zero on Course beats every policy
+        c_direct_zero = Course.objects.create(
+            university=uni,
+            name='Master of Stipend Research',
+            degree_level=Course.DEGREE_MASTERS,
+            campus='North Campus',
+            faculty_department='Faculty of Engineering',
+            tuition_fee=Decimal('0.00'),
+            currency='AUD',
+            is_active=True,
+            is_approved=True,
+        )
+        res_direct_zero = resolve_effective_course_policies(c_direct_zero)
+        self.assertEqual(res_direct_zero['tuition_annual_fee'], Decimal('0.00'))
+        self.assertEqual(tuition_coverage_kind(c_direct_zero, [p_fac]), 'direct')
+
+        # 5. Degree mismatch excluded completely; direct semester/total zero counts as direct
+        c_bach = Course.objects.create(
+            university=uni,
+            name='Bachelor of Engineering 8A',
+            degree_level=Course.DEGREE_BACHELORS,
+            campus='North Campus',
+            faculty_department='Faculty of Engineering',
+            is_active=True,
+            is_approved=True,
+        )
+        res_bach = resolve_effective_course_policies(c_bach)
+        self.assertIsNone(res_bach['tuition_annual_fee'])
+        self.assertEqual(tuition_coverage_kind(c_bach, [p_uni, p_deg_bd, p_campus, p_fac]), 'missing')
+
+        c_sem_zero = Course.objects.create(
+            university=uni,
+            name='Bachelor Semester Zero Test',
+            degree_level=Course.DEGREE_BACHELORS,
+            semester_tuition_fee=Decimal('0.00'),
+            is_active=True,
+            is_approved=True,
+        )
+        self.assertEqual(tuition_coverage_kind(c_sem_zero, []), 'direct')
+
+        # Aggregate metrics check: campus-only policy must not count unrelated South Campus university courses
+        uni_iso = University.objects.create(
+            country=country,
+            name='Isolated Campus Metric Uni',
+            slug='isolated-campus-metric-uni',
+            official_website='https://isolated.example.edu/',
+            is_active=True,
+        )
+        iso_north = Campus.objects.create(university=uni_iso, name='North Hub', city='Perth', is_main=True)
+        UniversityAdmissionPolicy.objects.create(
+            university=uni_iso,
+            campus=iso_north,
+            policy_scope=UniversityAdmissionPolicy.SCOPE_CAMPUS,
+            policy_type=UniversityAdmissionPolicy.TYPE_TUITION,
+            degree_level=Course.DEGREE_MASTERS,
+            tuition_annual_fee=Decimal('22000.00'),
+            tuition_currency='AUD',
+            verification_status='VERIFIED',
+            is_active=True,
+        )
+        c_iso_match = Course.objects.create(
+            university=uni_iso, name='Master North Only', degree_level=Course.DEGREE_MASTERS,
+            campus='North Hub', is_active=True, is_approved=True,
+        )
+        m_mid = get_phase5_policy_metrics()
+        c_iso_empty = Course.objects.create(
+            university=uni_iso, name='Master Unassigned Campus', degree_level=Course.DEGREE_MASTERS,
+            campus='', is_active=True, is_approved=True,
+        )
+        self.assertEqual(tuition_coverage_kind(c_iso_match, list(uni_iso.admission_policies.all())), 'inherited')
+        self.assertEqual(tuition_coverage_kind(c_iso_empty, list(uni_iso.admission_policies.all())), 'missing')
+        m_after = get_phase5_policy_metrics()
+        # Empty campus course must NOT increase inherited_tuition_covered
+        self.assertEqual(m_after['inherited_tuition_covered'], m_mid['inherited_tuition_covered'])
+        self.assertEqual(m_after['verified_tuition_covered'], m_mid['verified_tuition_covered'])
+        self.assertGreaterEqual(m_after['verified_tuition_covered'], 2)
+        self.assertGreaterEqual(m_after['inherited_tuition_covered'], 4)
