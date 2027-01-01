@@ -154,3 +154,45 @@ class TestCourseFAQs(TestCase):
             _resolve_logo_surface('/static/core/logos/queen-mary-university-of-london.png', 'https://www.qmul.ac.uk/Queen-Mary_RGB_White.png'),
             'dark',
         )
+
+    def test_phase7d_korean_nav_filter_title_metadata_and_personalized_cache_isolation(self):
+        from decimal import Decimal
+        from core.course_title_rules import clean_program_title, extract_title_embedded_metadata, non_program_reason
+        from core.models import StudentProfile
+        from core.views import _profile_cache_token
+
+        # Korean nav/menu/dormitory/notice blocked; genuine Korean/English majors preserved
+        self.assertTrue(non_program_reason('모바일 메뉴 닫기 (Undergraduate Major)'))
+        self.assertTrue(non_program_reason('백석학사(기숙사)', 'http://dormitory.bu.ac.kr/'))
+        self.assertTrue(non_program_reason('Close menu (Graduate Major)'))
+        self.assertTrue(non_program_reason("Master's and"))
+        self.assertEqual(non_program_reason('Department of Architecture (Graduate Major)', 'https://www.hongik.ac.kr/en/academics/intro-graduate-school.do?mode=view&deptCd=AB2150&depth=2'), '')
+        self.assertEqual(non_program_reason('MBA Future Business', 'https://www.flinders.edu.au/study/courses/master-business-administration-future-business'), '')
+
+        # Southampton / Surrey / Sussex title repair + metadata extraction
+        soton = 'BA Ancient History and History with Year Abroad Typical offer: ABB UCAS course code: V1V1 Duration: 4 years'
+        self.assertEqual(clean_program_title(soton), 'BA Ancient History and History with Year Abroad')
+        self.assertEqual(extract_title_embedded_metadata(soton)['program_code'], 'V1V1')
+        self.assertEqual(extract_title_embedded_metadata(soton)['duration'], '4 years')
+
+        surrey = 'AI for Translation and Interpreting Studies MSc | start date: September 2027 | study mode: Full-time | typical offer: 2:2 minimum'
+        self.assertEqual(clean_program_title(surrey), 'AI for Translation and Interpreting Studies MSc')
+        self.assertEqual(extract_title_embedded_metadata(surrey)['intake'], 'September 2027')
+        self.assertEqual(extract_title_embedded_metadata(surrey)['study_mode'], 'Full-time')
+        self.assertEqual(clean_program_title('Accounting and FinanceBSc (Hons)'), 'Accounting and Finance BSc (Hons)')
+
+        # Per-user cache isolation headers and tokens
+        p1 = StudentProfile.objects.create(
+            first_name='A', last_name='One', mobile='01711111111', email='a1@example.com',
+            ssc_gpa=Decimal('5.00'), ssc_passing_year=2020, hsc_gpa=Decimal('5.00'), hsc_passing_year=2022,
+        )
+        p2 = StudentProfile.objects.create(
+            first_name='B', last_name='Two', mobile='01722222222', email='b2@example.com',
+            ssc_gpa=Decimal('4.50'), ssc_passing_year=2020, hsc_gpa=Decimal('4.50'), hsc_passing_year=2022,
+        )
+        self.assertNotEqual(_profile_cache_token(p1), _profile_cache_token(p2))
+        self.assertNotEqual(_profile_cache_token(p1), _profile_cache_token(None))
+        resp = self.client.get('/api/recommendations/summary/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('Cookie', resp.get('Vary', ''))
+        self.assertIn('no-store', resp.get('Cache-Control', ''))

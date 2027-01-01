@@ -1,6 +1,6 @@
 :root {
   --ink: #12213c;
-  --muted: #72809a;
+  --muted: #5a6982;
   --blue: #4168ed;
   --blue2: #6a8bff;
   --bg: #f8faff;
@@ -760,29 +760,39 @@ button {
 }
 
 .uni h3 {
-  font-size: 15px;
+  font-size: 15.5px;
+  line-height: 1.35;
   margin: 2px 0 6px;
 }
 
 .uni p {
-  font-size: 12px;
-  color: #99a4b5;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #5f6f8a;
   margin: 0;
 }
 
 .unitags {
   display: flex;
-  gap: 8px;
-  margin-top: 16px;
+  gap: 7px;
+  margin-top: 15px;
   flex-wrap: wrap;
+  align-items: center;
 }
 
 .tag {
-  font-size: 11px;
+  font-size: 11.5px;
+  font-weight: 600;
   background: #f2f5fb;
-  color: #61718d;
-  border-radius: 7px;
-  padding: 7px 9px;
+  color: #4f607d;
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+.tag.tag-action {
+  background: #edf3ff;
+  color: #2952cf;
+  font-weight: 700;
 }
 
 .sectiontitle {
@@ -792,13 +802,13 @@ button {
 
 .course {
   border: 1px solid #edf0f6;
-  border-radius: 14px;
+  border-radius: 15px;
   background: white;
-  padding: 20px;
+  padding: 18px 20px;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 15px;
+  gap: 16px;
   margin: 12px 0;
   cursor: pointer;
   transition: .2s;
@@ -809,15 +819,66 @@ button {
   transform: translateX(3px);
 }
 
-.course h4 {
-  margin: 0 0 7px;
-  font-size: 14px;
+.course-main {
+  min-width: 0;
+  flex: 1;
 }
 
-.course p {
+.course-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.course h4 {
   margin: 0;
+  font-size: 15px;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.course-code-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: #3657a6;
+  background: #eef3ff;
+  border: 1px solid #d7e3ff;
+  border-radius: 6px;
+  padding: 2px 7px;
+}
+
+.course-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
   font-size: 12px;
-  color: #97a3b7;
+  line-height: 1.45;
+  color: #3c4d6b;
+}
+
+.course-meta-item strong {
+  font-weight: 700;
+  color: #23375a;
+}
+
+.course-meta-item.is-missing {
+  color: #7c89a0;
+  font-style: italic;
+}
+
+.course-side {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.course-arrow {
+  color: #4f71ed;
+  font-weight: 700;
 }
 
 .detail {
@@ -1943,6 +2004,34 @@ button {
   background: #172540;
   border-color: #253b64;
   color: #f8fafc;
+}
+
+.unilogo.unilogo-fallback {
+  background: linear-gradient(145deg, #eef3ff, #e2ebff);
+  border-color: #cfdcf7;
+  color: #2c4fa8;
+}
+
+@media (max-width: 600px) {
+  .course {
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 15px;
+    gap: 10px;
+  }
+
+  .course-side {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .detail .card {
+    padding: 18px 15px;
+  }
+
+  .detail h2 {
+    font-size: 23px;
+  }
 }
 
 .unilogo img {

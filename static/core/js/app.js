@@ -145,11 +145,17 @@ function handleLogoError(img) {
   if (!img || !img.parentElement) return;
   const parent = img.parentElement;
   parent.classList.remove('unilogo-dark');
+  parent.classList.add('unilogo-fallback');
   parent.textContent = img.dataset.initials || 'U';
 }
 
 function detectLogoSurface(img) {
-  if (!img || !img.parentElement || img.dataset.surface === 'dark') return;
+  if (!img || !img.parentElement) return;
+  if (img.complete && img.naturalWidth === 0) {
+    handleLogoError(img);
+    return;
+  }
+  if (img.dataset.surface === 'dark') return;
   try {
     const src = img.currentSrc || img.src || '';
     if (!src.startsWith(window.location.origin) && !src.startsWith('/')) return;
@@ -649,13 +655,15 @@ function renderUniversityCardsList(list, countryLabel) {
     const incompleteCnt = rec ? Number((rec.profile_incomplete_count || 0) + (rec.insufficient_info_count || 0)) : 0;
     const totalAvail = rec ? Number(rec.total_available_count || rec.total_courses_count || 0) : (Number(u.relevant_courses_count) || filteredCourses(u).length);
     const countTags = [];
-    if (verifiedCnt > 0) countTags.push(`<span class="tag">${verifiedCnt} Verified Match(es)</span>`);
-    if (potentialCnt > 0) countTags.push(`<span class="tag">${potentialCnt} Potential Match(es)</span>`);
-    if (incompleteCnt > 0) countTags.push(`<span class="tag">${incompleteCnt} Need Verification</span>`);
-    countTags.push(`<span class="tag">${totalAvail} ${levelText()} Total</span>`);
-    const statusBadge = rec
-      ? `<span class="${badgeClass(rec.overall_status)}">${escapeHtml(rec.status_label)}</span>`
-      : '';
+    if (verifiedCnt > 0) countTags.push(`<span class="elig-badge elig-eligible">${verifiedCnt} Verified Match</span>`);
+    if (potentialCnt > 0) countTags.push(`<span class="elig-badge elig-potentially_eligible">${potentialCnt} Potential Match</span>`);
+    if (verifiedCnt === 0 && potentialCnt === 0 && incompleteCnt > 0) {
+      countTags.push(`<span class="tag">${incompleteCnt} Info Pending</span>`);
+    }
+    countTags.push(`<span class="tag">${totalAvail} ${levelText()} Courses</span>`);
+    const statusBadge = rec && (verifiedCnt > 0 || potentialCnt > 0)
+      ? ''
+      : (rec ? `<span class="${badgeClass(rec.overall_status)}">${escapeHtml(rec.status_label)}</span>` : '');
     const locationText = locationLabel(u.city || u.location, u.state_province);
 
     return `
@@ -671,7 +679,7 @@ function renderUniversityCardsList(list, countryLabel) {
           ${statusBadge}
           ${countTags.join('')}
           ${rankTag}
-          <span class="tag">View courses ↗</span>
+          <span class="tag tag-action">View courses ↗</span>
         </div>
       </button>
     `;
@@ -749,7 +757,7 @@ async function renderUniversities() {
 
   get('uniTitle').textContent = 'Study in ' + countryLabel + '.';
   get('uniKicker').textContent = 'EXPLORE / ' + (currentCountry || '').toUpperCase();
-  get('universityLevelNote').innerHTML = levelNote() + englishMissingNoticeHtml();
+  get('universityLevelNote').innerHTML = levelNote();
   get('uniList').innerHTML = `<div class="empty">Loading matching ${escapeHtml(levelText())} universities...</div>`;
   const pag = get('uniPagination');
   if (pag) pag.innerHTML = '';
@@ -879,7 +887,7 @@ function renderUniversity() {
     <div class="disclaimer">Confirm campus location, courses, and latest rankings directly on the official university website before applying.</div>
   `;
 
-  get('courseLevelNote').innerHTML = levelNote() + englishMissingNoticeHtml();
+  get('courseLevelNote').innerHTML = levelNote();
   renderUniversityCourses();
 }
 
@@ -897,22 +905,39 @@ function renderCourseCardsHtml(courses) {
     const subjLabel = ev && ev.subject_category_label && ev.subject_category_label !== ev.status_label && ev.subject_status !== 'unmet'
       ? `<span class="subject-match-pill ${isNeutralSubj ? 'is-neutral' : ''}">${escapeHtml(ev.subject_category_label)}</span>`
       : '';
-    const subParts = [
-      c.tuition_fee ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.tuition_fee)}` : '',
+
+    const feeDisplay = c.tuition_fee
+      ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.tuition_fee)}${c.tuition_fee_period ? ' / ' + escapeHtml(c.tuition_fee_period) : ''}`
+      : (c.semester_tuition_fee
+          ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.semester_tuition_fee)} / sem`
+          : (c.total_program_fee ? `${c.currency ? escapeHtml(c.currency) + ' ' : ''}${escapeHtml(c.total_program_fee)} total` : ''));
+    const engDisplay = [
       c.min_ielts_overall ? `IELTS ${escapeHtml(c.min_ielts_overall)}` : '',
       c.min_pte_overall ? `PTE ${escapeHtml(c.min_pte_overall)}` : '',
-      c.duration ? escapeHtml(c.duration) : ''
+    ].filter(Boolean).join(' · ');
+    const campusDisplay = c.campus || (currentUni && currentUni.location) || '';
+    const metaChips = [
+      feeDisplay ? `<span class="course-meta-item"><strong>Fee:</strong> ${feeDisplay}</span>` : `<span class="course-meta-item is-missing">Fee not listed</span>`,
+      engDisplay ? `<span class="course-meta-item"><strong>English:</strong> ${engDisplay}</span>` : `<span class="course-meta-item is-missing">English req not listed</span>`,
+      c.duration ? `<span class="course-meta-item"><strong>Duration:</strong> ${escapeHtml(c.duration)}</span>` : '',
+      c.intake ? `<span class="course-meta-item"><strong>Intake:</strong> ${escapeHtml(c.intake)}</span>` : '',
+      campusDisplay ? `<span class="course-meta-item">📍 ${escapeHtml(campusDisplay)}</span>` : '',
     ].filter(Boolean);
+    const codeBadge = c.program_code ? `<span class="course-code-pill">${escapeHtml(c.program_code)}</span>` : '';
+
     return `
       <div class="course" data-course="${c.id}" role="button" tabindex="0">
-        <div>
-          <h4>${escapeHtml(c.name)}</h4>
-          ${subParts.length ? `<p>${subParts.join(' · ')}</p>` : ''}
+        <div class="course-main">
+          <div class="course-title-row">
+            <h4>${escapeHtml(c.name)}</h4>
+            ${codeBadge}
+          </div>
+          <div class="course-meta">${metaChips.join('')}</div>
           ${subjLabel}
         </div>
-        <div style="display:flex;align-items:center;gap:10px">
+        <div class="course-side">
           ${statusHtml}
-          <span style="color:#7390de">↗</span>
+          <span class="course-arrow" aria-hidden="true">↗</span>
         </div>
       </div>
     `;
@@ -1272,42 +1297,35 @@ async function renderCourse() {
       ? `<div style="margin-top:6px"><span class="subject-match-pill ${ev.overall_status === 'not_eligible' ? 'is-unmet' : (ev.subject_status === 'not_provided' || ev.subject_status === 'needs_verification' ? 'is-neutral' : '')}">${escapeHtml(ev.subject_category_label)}</span></div>`
       : '';
 
-    const passedList = (ev.matched_requirements || []).length
-      ? `<li><strong>Criteria passed:</strong> ${escapeHtml(ev.matched_requirements.join(', '))}</li>`
-      : '';
-    const failedList = (ev.unmet_requirements || []).length
-      ? `<li><strong>Below minimum:</strong> ${escapeHtml(ev.unmet_requirements.join(', '))}</li>`
-      : '';
     const missingStu = Array.isArray(ev.missing_student_information) ? ev.missing_student_information : [];
     const missingUni = Array.isArray(ev.missing_university_information) ? ev.missing_university_information : [];
     const missingStuHtml = missingStu.length
-      ? `<li><strong>Missing from your profile:</strong> ${escapeHtml(missingStu.join(', '))}</li>`
+      ? `<li><strong>Needed from your profile:</strong> ${escapeHtml(missingStu.join(', '))}</li>`
       : '';
     const missingUniHtml = missingUni.length
-      ? `<li><strong>Missing official university data:</strong> ${escapeHtml(missingUni.join(', '))}</li>`
+      ? `<li><strong>Unavailable from university source:</strong> ${escapeHtml(missingUni.join(', '))}</li>`
       : '';
-    const fallbackMissingHtml = (!missingStu.length && !missingUni.length && (ev.missing_requirements || []).length)
-      ? `<li><strong>Information missing / needs verification:</strong> ${escapeHtml(ev.missing_requirements.join(', '))}</li>`
+    const breakdownHtml = (missingStuHtml || missingUniHtml)
+      ? `<ul class="elig-reasons" style="margin-top:6px">${missingStuHtml}${missingUniHtml}</ul>`
       : '';
-    const breakdownHtml = (passedList || failedList || missingStuHtml || missingUniHtml || fallbackMissingHtml)
-      ? `<ul class="elig-reasons" style="margin-top:6px">${passedList}${failedList}${missingStuHtml}${missingUniHtml}${fallbackMissingHtml}</ul>`
+    const fallbackReasonsHtml = (!compareRows && (ev.reasons || []).length)
+      ? `<ul class="elig-reasons">${ev.reasons.map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>`
       : '';
 
     eligibilityHtml = `
       <div class="elig-panel">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-          <strong style="font-size:14px">Profile-Based Eligibility &amp; Subject Assessment</strong>
+          <strong style="font-size:14.5px">Profile-Based Eligibility &amp; Subject Assessment</strong>
           <span class="${badgeClass(ev.overall_status)}">${escapeHtml(ev.status_label)}</span>
         </div>
         ${categoryPillsHtml}
         ${subjCategoryHtml}
-        <p style="margin:8px 0 4px;font-size:13px;color:#21375f">${escapeHtml(ev.summary)}</p>
+        <p style="margin:10px 0 4px;font-size:13.5px;line-height:1.55;color:#1d3257">${escapeHtml(ev.summary)}</p>
         ${breakdownHtml}
-        ${(ev.reasons || []).length ? `<div style="margin:8px 0 2px;font-size:12px;font-weight:700;color:#31466d">Assessment breakdown:</div><ul class="elig-reasons">${ev.reasons.map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>` : ''}
+        ${fallbackReasonsHtml}
         ${compareRows}
         ${evSourceHtml}
-        <p style="margin:10px 0 0;font-size:12px;color:#4f6180"><strong>Scholarship Eligibility (Evaluated Separately):</strong> ${escapeHtml(ev.scholarship_status)} — ${escapeHtml(ev.scholarship_note)}</p>
-        <p style="margin:6px 0 0;font-size:11.5px;color:#687895"><em>${escapeHtml(ev.disclaimer || DEFAULT_ADMISSION_DISCLAIMER)}</em></p>
+        <p style="margin:10px 0 0;font-size:12px;color:#4f6180"><strong>Scholarship Eligibility:</strong> ${escapeHtml(ev.scholarship_status)} — ${escapeHtml(ev.scholarship_note)}</p>
       </div>
     `;
   }
